@@ -126,6 +126,20 @@ clean:
 
 .PHONY: all test clean
 
+# Touchscreen routing and conversion are pure Swift; use TOUCH_SCROLL_SWIFTC=swiftc
+# with a non-Apple Swift toolchain. The USB report test also runs on Linux.
+TOUCH_SCROLL_SWIFTC ?= xcrun --sdk macosx swiftc
+$(B)/test_touch_scroll_wheel: ios/Henge/TouchScrollWheel.swift tests/test_touch_scroll_wheel.swift | $(B)
+	$(TOUCH_SCROLL_SWIFTC) -swift-version 5 -parse-as-library $^ -o $@
+$(B)/test_touch_scroll_routing: ios/Henge/TouchScrollRouting.swift tests/test_touch_scroll_routing.swift | $(B)
+	$(TOUCH_SCROLL_SWIFTC) -swift-version 5 -parse-as-library $^ -o $@
+test-touch-scroll: $(B)/test_touch_scroll_wheel $(B)/test_touch_scroll_routing
+	$(B)/test_touch_scroll_wheel
+	$(B)/test_touch_scroll_routing
+test-xhci-mouse:
+	sh tests/run_xhci_mouse.sh
+.PHONY: test-touch-scroll test-xhci-mouse
+
 # ---- iOS: the engine as a static library for the Henge app (ios/) ----
 # make ios-lib -> build/ios/libhengevm.a. Networking links the arm64 iOS builds
 # of libslirp and glib from Husk's sysroot (scripts there make them); see ios/README.md.
