@@ -38,6 +38,10 @@ jobs:
         with:
           path: Henge
 
+      - name: Test touchscreen scrolling and USB mouse reports
+        working-directory: Henge
+        run: make test-touch-scroll test-xhci-mouse
+
       # fetch_deps.sh copies prebuilt pieces out of a BUILT Husk checkout:
       # StikJIT.xcframework (vendored in Husk's repo, comes with checkout),
       # libhusk_rppairing.a (scripts/build_rppairing_ios.sh) and the
