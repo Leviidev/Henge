@@ -741,6 +741,14 @@ static void wheel(uint16_t axis, int amount) {
 void hv_vm_mouse_wheel(int dy) { wheel(HV_REL_WHEEL, dy); }
 void hv_vm_mouse_hwheel(int dx) { wheel(HV_REL_HWHEEL, dx); }
 
+/* Direct USB HID wheel input, independent of the guest's trackpad recognizer. */
+int hv_vm_usb_mouse_ready(void) {
+    return !atomic_load(&input_stopping) && hv_xhci_mouse_ready(board.usb);
+}
+void hv_vm_usb_mouse_scroll(int wheel, int pan) {
+    if (!atomic_load(&input_stopping)) hv_xhci_mouse(board.usb, 0, 0, wheel, pan);
+}
+
 void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms) {
     if (x < 0) x = 0;
     if (x > HV_TP_SENSOR_X) x = HV_TP_SENSOR_X;
