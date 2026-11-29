@@ -6,6 +6,9 @@ struct SettingsView: View {
     @AppStorage(HardwareMouse.speedKey) private var mouseSpeed = 1.0
     @AppStorage(HardwareMouse.reverseKey) private var reverseScrolling = false
     @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.3
+    @AppStorage(TouchScrollRouting.modeKey) private var touchScrollMode = TouchScrollRouting.Mode.wheel
+    @AppStorage(TouchScrollRouting.speedKey) private var touchScrollSpeed = 1.0
+    @AppStorage(TouchScrollRouting.reverseKey) private var reverseTouchScroll = false
     @AppStorage(VolumeClicks.inputModeKey) private var inputMode = VolumeClicks.InputMode.touchscreen
     @AppStorage(VolumeClicks.modeKey) private var volumeMode = VolumeClicks.Mode.delayHold
     @AppStorage(VolumeClicks.swapKey) private var swapButtons = false
@@ -82,6 +85,29 @@ struct SettingsView: View {
                     }
                     .listRowBackground(Desk.card)
                 }
+                Section("Touchscreen scrolling") {
+                    Picker("Two-finger scrolling", selection: $touchScrollMode) {
+                        Text("Mouse wheel").tag(TouchScrollRouting.Mode.wheel)
+                        Text("Mac trackpad").tag(TouchScrollRouting.Mode.trackpad)
+                    }
+                    .pickerStyle(.menu)
+                    if touchScrollMode == .wheel {
+                        VStack(alignment: .leading, spacing: 4) {
+                            LabeledContent("Scroll speed", value: String(format: "%.2f×", touchScrollSpeed))
+                            Slider(value: $touchScrollSpeed, in: 0.25...3, step: 0.05)
+                                .accessibilityLabel("Touchscreen scroll speed")
+                        }
+                        Toggle("Reverse two-finger scrolling", isOn: $reverseTouchScroll)
+                        Text("Move two fingers to scroll in wheel steps. Lift your fingers to stop; there is no added momentum. One finger points, three fingers use Mac gestures, and a four-finger tap shows the controls. Changes apply to the next gesture.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Text("For smooth scrolling, install Mos via Homebrew inside the Mac and enable it. Basic wheel scrolling works without it.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } else {
+                        Text("macOS interprets your touchscreen as a Magic Trackpad, including two-finger scrolling and momentum. Use the Mac's trackpad settings to adjust this mode.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                .listRowBackground(Desk.card)
                 if !Device.isPad {
                     Section("Trackpad") {
                         Picker("Input mode", selection: $inputMode) {

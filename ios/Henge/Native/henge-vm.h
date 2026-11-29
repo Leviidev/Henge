@@ -91,6 +91,12 @@ void henge_vm_mouse_move(int dx, int dy);
 void henge_vm_mouse_button(int button, int down);
 /* Wheel units: dy > 0 up, dx > 0 right. */
 void henge_vm_mouse_scroll(int dx, int dy);
+/* USB mouse wheel units: wheel > 0 up, pan > 0 right. Readiness is false before
+   the guest has configured the USB mouse, or while no Mac session is running. */
+int henge_vm_usb_mouse_ready(void);
+void henge_vm_usb_mouse_scroll(int wheel, int pan);
+/* Momentary button 0..4; preserves held buttons. Returns 1 if handled, 0 if unavailable/invalid. */
+int henge_vm_usb_mouse_click(int button);
 /* The Magic Trackpad 2 the Mac sees on its USB bus: a finger on it. phase: 0 down, 1 move, 2 up;
    finger a stable 1..15 per touch; x, y sensor units 0..8134, 0..5206. ts_ms is the touch
    sample's own clock in ms, so the guest computes finger speed from real sample timing. */
