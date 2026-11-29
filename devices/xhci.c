@@ -1228,9 +1228,8 @@ void hv_xhci_mouse(HvXhci *x, int dx, int dy, int wheel, int pan) {
     hv_machine_wake(x->m);
 }
 
-void hv_xhci_mouse_buttons(HvXhci *x, unsigned buttons) {
-    if (!x || x->ms_unplugged) return;
-    pthread_mutex_lock(&x->mu);
+/* Under x->mu: each button transition keeps a report of its own. */
+static void ms_set_buttons(HvXhci *x, unsigned buttons) {
     if (x->ms_buttons != (buttons & 0x1f)) {
         x->ms_buttons = (uint8_t)(buttons & 0x1f);
         /* Always a report of its own: a press must not merge into the move before it. */
@@ -1241,8 +1240,31 @@ void hv_xhci_mouse_buttons(HvXhci *x, unsigned buttons) {
         memset(r, 0, HV_MS_REPORT_LEN);
         r[0] = x->ms_buttons;
     }
+}
+
+void hv_xhci_mouse_buttons(HvXhci *x, unsigned buttons) {
+    if (!x || x->ms_unplugged) return;
+    pthread_mutex_lock(&x->mu);
+    ms_set_buttons(x, buttons);
     pthread_mutex_unlock(&x->mu);
     hv_machine_wake(x->m);
+}
+
+int hv_xhci_mouse_click(HvXhci *x, unsigned button) {
+    if (!x || button >= 5) return 0;
+    pthread_mutex_lock(&x->mu);
+    if (x->ms_unplugged || !atomic_load(&x->ms_ready)) {
+        pthread_mutex_unlock(&x->mu);
+        return 0;
+    }
+    /* A tap is one transaction: another input source cannot change its held
+       buttons between the press and restore. An already-held bit stays held. */
+    unsigned before = x->ms_buttons;
+    ms_set_buttons(x, before | (1u << button));
+    ms_set_buttons(x, before);
+    pthread_mutex_unlock(&x->mu);
+    hv_machine_wake(x->m);
+    return 1;
 }
 
 int hv_xhci_mouse_ready(const HvXhci *x) {
