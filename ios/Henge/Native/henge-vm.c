@@ -422,6 +422,12 @@ void henge_vm_usb_mouse_scroll(int wheel, int pan) {
     hv_vm_usb_mouse_scroll(wheel, pan);
     pthread_rwlock_unlock(&api_lock);
 }
+int henge_vm_usb_mouse_click(int button) {
+    if (!lock_running()) return 0;
+    int handled = hv_vm_usb_mouse_click(button);
+    pthread_rwlock_unlock(&api_lock);
+    return handled;
+}
 int henge_vm_pointer(int *x, int *y) {
     if (!lock_running()) return -1;
     int result = hv_vm_pointer(x, y);
