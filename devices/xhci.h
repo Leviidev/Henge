@@ -119,6 +119,10 @@ void hv_xhci_touch_button(HvXhci *x, int down);
 void hv_xhci_mouse(HvXhci *x, int dx, int dy, int wheel, int pan);
 /* Any thread: the mouse's buttons, bit 0 primary, 1 secondary, 2 middle, 3 back, 4 forward. */
 void hv_xhci_mouse_buttons(HvXhci *x, unsigned buttons);
+/* Any thread: one click of button 0..4, preserving independently held buttons.
+   Returns 1 when handled (also if that button is already held), 0 if invalid or
+   the guest has not configured the mouse. Press and restore are atomic. */
+int hv_xhci_mouse_click(HvXhci *x, unsigned button);
 /* Whether the guest has configured the mouse and is reading it: until then its input belongs elsewhere. */
 int hv_xhci_mouse_ready(const HvXhci *x);
 /* CPU thread: hand waiting reports to the guest. */
