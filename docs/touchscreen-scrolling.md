@@ -58,6 +58,12 @@ lift, including its two-finger tail. Four-finger taps still reveal the controls.
 Tap-to-click, two-finger right-click, and one-finger hold/drag remain available.
 Cancelled gestures cannot generate a tap, right-click or control reveal.
 
+Two-finger taps use the USB mouse's actual secondary button once that device is
+ready. The press and release are queued together while preserving any physical
+mouse buttons already held. This avoids the legacy Control-plus-left-click
+workaround becoming Command-click when the guest remaps Control and Command.
+Before USB mouse readiness, the existing Control-click fallback still applies.
+
 Cancellation, removal of the input surface, or app deactivation releases native
 contacts and any held touchscreen drag. If the USB mouse is unavailable when a
 gesture starts, that gesture uses the trackpad. If the mouse becomes unavailable
