@@ -748,6 +748,9 @@ int hv_vm_usb_mouse_ready(void) {
 void hv_vm_usb_mouse_scroll(int wheel, int pan) {
     if (!atomic_load(&input_stopping)) hv_xhci_mouse(board.usb, 0, 0, wheel, pan);
 }
+int hv_vm_usb_mouse_click(int button) {
+    return !atomic_load(&input_stopping) && hv_xhci_mouse_click(board.usb, (unsigned)button);
+}
 
 void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms) {
     if (x < 0) x = 0;
