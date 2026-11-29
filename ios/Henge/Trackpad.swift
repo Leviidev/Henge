@@ -286,8 +286,12 @@ struct Trackpad: UIViewRepresentable {
 
         /// A brief press of a mouse button: down then up.
         private func click(_ button: Int32) {
-            henge_vm_mouse_button(button, 1)
-            henge_vm_mouse_button(button, 0)
+            // A real secondary button is independent of the guest's modifier
+            // remapping. Keep the legacy fallback until its USB mouse is ready.
+            if button != 1 || henge_vm_usb_mouse_click(button) == 0 {
+                henge_vm_mouse_button(button, 1)
+                henge_vm_mouse_button(button, 0)
+            }
             buzz.impactOccurred()
         }
 
