@@ -104,6 +104,8 @@ void hv_vm_mouse_hwheel(int dx);
    Ready is false until the guest has configured its interrupt endpoint. */
 int hv_vm_usb_mouse_ready(void);
 void hv_vm_usb_mouse_scroll(int wheel, int pan);
+/* Momentary button 0..4; preserves held buttons. Returns 1 if handled, 0 if unavailable/invalid. */
+int hv_vm_usb_mouse_click(int button);
 /* The Magic Trackpad 2 on the USB bus: a finger on it. phase: 0 down, 1 move, 2 up; id a
    stable 1..15 per touch; x, y in sensor units (HV_TP_SENSOR_* in devices/xhci.h).
    ts_ms is the touch sample's own clock in ms (see hv_xhci_touch). */
