@@ -107,6 +107,12 @@ void hv_raise_abort(HvCpu *cpu, int insn, uint64_t va, uint32_t fsc, int wnr, in
     uint32_t ec = insn ? (cpu->el ? HV_EC_IABT_SAME : HV_EC_IABT_LOWER)
                        : (cpu->el ? HV_EC_DABT_SAME : HV_EC_DABT_LOWER);
     uint32_t iss = fsc | (uint32_t)(wnr && !insn) << 6 | (uint32_t)s1ptw << 7;
+    if (cpu->m->log && fsc == HV_FSC_ALIGNMENT) {
+        uint32_t word = 0;
+        uint64_t pa;
+        if (!hv_mmu_access(cpu, pc, HV_ACC_EXEC, cpu->el, &pa)) hv_phys_read(cpu->m, pa, &word, 4);
+        fprintf(stderr, "alignment fault: pc %llx insn %08x va %llx el%u\n", (unsigned long long)pc, word, (unsigned long long)va, cpu->el);
+    }
     hv_raise_sync(cpu, ec, iss, va, pc);
 }
 
@@ -241,7 +247,7 @@ int hv_exception_insn(HvCpu *cpu, uint32_t insn, uint64_t pc) {
         hv_take_exception(cpu, HV_EXC_SYNC, HV_EC_SVC64 << 26 | 1u << 25 | imm16, 0, 0, pc + 4);
         return 1;
     }
-    if (opc == 0 && ll == 2 && cpu->el == 1) { /* HVC: the hypervisor's PSCI and vmapple's PAC calls */
+    if (((opc == 0 && ll == 2) || (opc == 0 && ll == 3 && cpu->m->psci_smc)) && cpu->el == 1) { /* HVC (or SMC on boards with psci_smc): PSCI and vmapple's PAC calls */
         cpu->x[0] = psci(cpu, cpu->x[0]);
         if (!cpu->halted && !cpu->off) return 0; /* like a call: the block carries on (xnu makes one per context switch) */
         cpu->pc = pc + 4;
