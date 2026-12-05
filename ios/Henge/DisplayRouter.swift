@@ -6,6 +6,9 @@ import QuartzCore
 @MainActor
 final class DisplayRouter: ObservableObject {
     @Published private(set) var isExternal = false
+    /// The size of the screen the Mac is shown on when an external display is
+    /// connected, so macOS starts at that resolution. nil: use the Mac's own saved screen size.
+    @Published private(set) var externalScreenSize: CGSize?
 
     private var targets = DisplayTargetSelection()
     private var layers: [UUID: CAMetalLayer] = [:]
@@ -21,6 +24,12 @@ final class DisplayRouter: ObservableObject {
         targets.disconnect(id)
         updateTarget()
         layers.removeValue(forKey: id)
+    }
+
+    /// Records the size of a screen that is showing the Mac, so the VM can start
+    /// macOS at that resolution. Call when an external display connects or disconnects (nil).
+    func setExternalScreenSize(_ size: CGSize?) {
+        externalScreenSize = size
     }
 
     /// Re-present the latest frame after layout or a return from the background,
