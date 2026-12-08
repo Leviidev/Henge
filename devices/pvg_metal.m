@@ -43,6 +43,7 @@ static int cursor_scale(void) {
 #include <string.h>
 
 #include "pvg_lite.h"
+#include "pvg_linear_layout.h"
 #include "metallib.h"
 
 #if !TARGET_OS_IPHONE
@@ -72,6 +73,8 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     uint32_t generation; /* a new mapping since: what was made from it is out of date */
     HvObject *follows; /* made from this one's buffer */
     uint32_t follows_generation;
+    /* A linear texture Metal cannot view directly, copied at exec boundaries. */
+    uint64_t linear_offset, linear_row;
     uint64_t length;
     uint32_t vpage;
     uint32_t *pages;
@@ -238,7 +241,7 @@ static BOOL linear_texture_fits(id<MTLDevice> device, MTLTextureDescriptor *t, u
     NSUInteger bpp = pixel_bytes(t.pixelFormat);
     if (!bpp) return YES; /* not checked: as before */
     NSUInteger align = [device minimumLinearTextureAlignmentForPixelFormat:t.pixelFormat];
-    BOOL ok = row >= t.width * bpp && (!align || (row % align == 0 && offset % align == 0)) && offset + row * t.height <= length;
+    BOOL ok = hv_pvg_linear_layout(t.width, t.height, bpp, offset, row, length, align) == HV_PVG_LINEAR_VIEW;
     if (!ok) {
         static int told;
         if (told++ < 8) fprintf(stderr, "hengevm: pvg-metal: a %lux%lu format %lu texture can't sit on rows of %llu bytes at %llu in %lu: left empty\n",
@@ -754,7 +757,26 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
     t.usage |= MTLTextureUsageShaderRead;
     o->parent = b;
     o->follows = b, o->follows_generation = b->generation;
-    if (linear_texture_fits(device, t, h.offset, h.row, buffer.length)) o->object = [buffer newTextureWithDescriptor:t offset:h.offset bytesPerRow:h.row];
+    NSUInteger bpp = pixel_bytes(t.pixelFormat);
+    HvPvgLinearLayout layout = bpp
+        ? hv_pvg_linear_layout(t.width, t.height, bpp, h.offset, h.row, buffer.length,
+                               [device minimumLinearTextureAlignmentForPixelFormat:t.pixelFormat])
+        : HV_PVG_LINEAR_VIEW;
+    if (layout == HV_PVG_LINEAR_VIEW)
+        o->object = [buffer newTextureWithDescriptor:t offset:h.offset bytesPerRow:h.row];
+    if (!o->object && bpp && layout != HV_PVG_LINEAR_INVALID &&
+        t.textureType == MTLTextureType2D && t.mipmapLevelCount == 1 &&
+        t.arrayLength == 1 && t.sampleCount == 1 && t.depth == 1) {
+        /* Metal's blit offsets and pitches need pixel alignment, not the
+           stricter alignment of newTextureWithDescriptor:offset:bytesPerRow:. */
+        t.storageMode = MTLStorageModePrivate;
+        t.hazardTrackingMode = MTLHazardTrackingModeTracked;
+        o->object = [device newTextureWithDescriptor:t];
+        if (o->object) {
+            o->linear_offset = h.offset;
+            o->linear_row = h.row;
+        }
+    }
     if (!o->object) [self complain:[NSString stringWithFormat:@"linear texture format %lu row %llu failed", (unsigned long)t.pixelFormat, h.row]];
 }
 
@@ -1134,7 +1156,7 @@ static void sync_iosurface(HvObject *s) {
         }
         if (!o->follows) return o;
         if (o->follows->mapped) refresh_pages(self, task, o->follows);
-        if (o->follows->generation == o->follows_generation) return o;
+        if (o->linear_row || o->follows->generation == o->follows_generation) return o;
     }
     o = [HvObject new];
     memcpy(o->entry, e, 12);
@@ -1188,6 +1210,29 @@ static BOOL has_guest_pages(HvObject *o) {
     for (uint64_t i = 0; o->pages && i < n; i++)
         if (o->pages[i]) return YES;
     return NO;
+}
+
+/* Views of a copied linear texture use its private pixels too. */
+static HvObject *linear_copy_owner(HvObject *o) {
+    for (; o; o = o->parent)
+        if (o->linear_row) return o;
+    return nil;
+}
+
+static void copy_linear_pixels(id<MTLBlitCommandEncoder> blit, HvObject *o, BOOL toBuffer) {
+    id<MTLBuffer> buffer = o->parent->object;
+    id<MTLTexture> texture = o->object;
+    if (!buffer) return;
+    MTLOrigin origin = MTLOriginMake(0, 0, 0);
+    MTLSize size = MTLSizeMake(texture.width, texture.height, 1);
+    if (toBuffer)
+        [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size
+                      toBuffer:buffer destinationOffset:o->linear_offset destinationBytesPerRow:o->linear_row
+       destinationBytesPerImage:0];
+    else
+        [blit copyFromBuffer:buffer sourceOffset:o->linear_offset sourceBytesPerRow:o->linear_row
+         sourceBytesPerImage:0 sourceSize:size toTexture:texture
+             destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
 }
 
 /* Between guest memory and the GPU's own copy, in the layout the guest was told. */
@@ -2099,6 +2144,7 @@ typedef struct {
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLBlitCommandEncoder> blit = nil;
     BOOL sync_after = NO;
+    NSMutableSet<HvObject *> *linear_reads = nil, *linear_writes = nil;
     for (uint32_t i = 0; i < nres; i++) {
         HvObject *o = [self object:res[i * 2] task:task];
         if (!o) continue;
@@ -2118,6 +2164,20 @@ typedef struct {
             o->host_valid = YES;
         }
         if (res[i * 2 + 1] & 4) sync_after = YES;
+        HvObject *linear = linear_copy_owner(o);
+        if (linear) {
+            if (!linear_reads) linear_reads = [NSMutableSet set];
+            [linear_reads addObject:linear];
+            if (res[i * 2 + 1] & 2) {
+                if (!linear_writes) linear_writes = [NSMutableSet set];
+                [linear_writes addObject:linear];
+            }
+        }
+    }
+    /* Upload after any guest pages backing these buffers have been uploaded. */
+    for (HvObject *linear in linear_reads) {
+        if (!blit) blit = [cb blitCommandEncoder];
+        copy_linear_pixels(blit, linear, NO);
     }
     [blit endEncoding];
     /* Bit 1: this exec writes it, so the guest's copy is out of date from here on. Never
@@ -2193,6 +2253,11 @@ typedef struct {
         if (!more && e) { [e endEncoding]; e = nil; }
     }
     if (e) [e endEncoding];
+    if (linear_writes.count) {
+        id<MTLBlitCommandEncoder> back = [cb blitCommandEncoder];
+        for (HvObject *linear in linear_writes) copy_linear_pixels(back, linear, YES);
+        [back endEncoding];
+    }
     if (sync_after) { /* the guest wants these back as soon as this is done */
         id<MTLBlitCommandEncoder> back = nil;
         for (uint32_t i = 0; i < nres; i++) {
