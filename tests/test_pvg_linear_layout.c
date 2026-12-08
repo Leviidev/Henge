@@ -5,6 +5,9 @@
 #include <stdio.h>
 
 int main(void) {
+    /* The Finder icon's row stride and a directly addressable control. */
+    assert(hv_pvg_linear_layout(102, 102, 4, 0, 416, 416 * 102, 64) == HV_PVG_LINEAR_COPY);
+    assert(hv_pvg_linear_layout(102, 102, 4, 0, 512, 512 * 102, 64) == HV_PVG_LINEAR_VIEW);
     /* BGRA layouts captured from the macOS 27 login screen and desktop. */
     assert(hv_pvg_linear_layout(36, 32, 4, 0, 160, 16384, 64) == HV_PVG_LINEAR_COPY);
     assert(hv_pvg_linear_layout(52, 52, 4, 0, 224, 16384, 64) == HV_PVG_LINEAR_COPY);

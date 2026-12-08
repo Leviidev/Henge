@@ -155,6 +155,8 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     BOOL pipeline_set; /* in the open encoder */
     BOOL tess_factors; /* so is a tessellation factor buffer */
     uint32_t pre_raster_samples, pre_imageblock, pre_threadgroup, pre_tile_w, pre_tile_h; /* for the next pass */
+    NSMutableSet<HvObject *> *bound_linear_reads;
+    NSMutableSet<HvObject *> *bound_linear_writes;
     BOOL tracing; /* HV_PVG_TRACE_FILE exists: say what each exec draws */
     /* The newest frame, BGRA, for hv_pvg_metal_frame, and the same without the pointer on it. */
     uint8_t *frame, *base;
@@ -1191,6 +1193,23 @@ static void sync_iosurface(HvObject *s) {
     return o;
 }
 
+typedef enum { LinearRead, LinearWrite, LinearShaderBinding } LinearAccess;
+static HvObject *linear_copy_owner(HvObject *o);
+
+- (id)boundTexture:(uint32_t)ref task:(uint32_t)task access:(LinearAccess)access {
+    HvObject *o = [self object:ref task:task];
+    HvObject *owner = linear_copy_owner(o);
+    if (owner && owner->parent->plain_buffer) {
+        if (!bound_linear_reads) bound_linear_reads = [NSMutableSet set];
+        [bound_linear_reads addObject:owner];
+        if (access == LinearWrite || (access == LinearShaderBinding && ([(id<MTLTexture>)o->object usage] & MTLTextureUsageShaderWrite))) {
+            if (!bound_linear_writes) bound_linear_writes = [NSMutableSet set];
+            [bound_linear_writes addObject:owner];
+        }
+    }
+    return o ? o->object : nil;
+}
+
 - (id)get:(uint32_t)ref task:(uint32_t)task {
     HvObject *o = [self object:ref task:task];
     return o ? o->object : nil;
@@ -1320,8 +1339,8 @@ typedef struct {
     MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
 #define ATTACH(a, o)                                                 \
     do {                                                             \
-        a.texture = [self get:U32((o)) task:task];                   \
-        a.resolveTexture = [self get:U32((o) + 4) task:task];        \
+        a.texture = [self boundTexture:U32((o)) task:task access:LinearWrite];                   \
+        a.resolveTexture = [self boundTexture:U32((o) + 4) task:task access:LinearWrite];        \
         a.level = U16((o) + 8), a.slice = U16((o) + 10);             \
         a.depthPlane = U16((o) + 12), a.resolveLevel = U16((o) + 14); \
         a.resolveSlice = U16((o) + 16), a.resolveDepthPlane = U16((o) + 18); \
@@ -1521,7 +1540,7 @@ typedef struct {
         __unsafe_unretained id<MTLTexture> items[128];
         id strong[128];
         for (uint32_t i = 0; i < count; i++) {
-            strong[i] = [self get:U32(8 + i * 4) task:task];
+            strong[i] = [self boundTexture:U32(8 + i * 4) task:task access:LinearRead];
             items[i] = strong[i];
         }
         if (tracing) for (uint32_t i = 0; i < count; i++) {
@@ -1602,7 +1621,7 @@ typedef struct {
         __unsafe_unretained id<MTLTexture> items[128];
         id strong[128];
         for (uint32_t i = 0; i < count; i++) {
-            strong[i] = [self get:U32(8 + i * 4) task:task];
+            strong[i] = [self boundTexture:U32(8 + i * 4) task:task access:LinearRead];
             items[i] = strong[i];
         }
         [e setVertexTextures:items withRange:NSMakeRange(index, count)];
@@ -1904,7 +1923,7 @@ typedef struct {
         __unsafe_unretained id<MTLTexture> items[128];
         id strong[128];
         for (uint32_t i = 0; i < count; i++) {
-            strong[i] = [self get:U32(8 + i * 4) task:task];
+            strong[i] = [self boundTexture:U32(8 + i * 4) task:task access:LinearShaderBinding];
             items[i] = strong[i];
         }
         if (tracing) for (uint32_t i = 0; i < count; i++) {
@@ -1965,7 +1984,7 @@ typedef struct {
     }
     case 300: { /* buffer to texture */
         id<MTLBuffer> b = [self get:U32(0) task:task];
-        id<MTLTexture> t = [self get:U32(4) task:task];
+        id<MTLTexture> t = [self boundTexture:U32(4) task:task access:LinearWrite];
         if (!b || !t) break;
         MTLSize size;
         MTLOrigin origin;
@@ -1980,7 +1999,7 @@ typedef struct {
         break;
     }
     case 302: { /* texture to buffer */
-        id<MTLTexture> t = [self get:U32(0) task:task];
+        id<MTLTexture> t = [self boundTexture:U32(0) task:task access:LinearRead];
         id<MTLBuffer> b = [self get:U32(4) task:task];
         if (!b || !t) break;
         MTLOrigin origin;
@@ -1991,7 +2010,7 @@ typedef struct {
         break;
     }
     case 303: { /* texture to texture */
-        id<MTLTexture> a = [self get:U32(0) task:task], b = [self get:U32(4) task:task];
+        id<MTLTexture> a = [self boundTexture:U32(0) task:task access:LinearRead], b = [self boundTexture:U32(4) task:task access:LinearWrite];
         if (!a || !b) break;
         MTLOrigin from, to;
         MTLSize size;
@@ -2253,6 +2272,22 @@ typedef struct {
         if (!more && e) { [e endEncoding]; e = nil; }
     }
     if (e) [e endEncoding];
+    // macOS can declare just the backing buffer in the exec resource list.
+    // Queue uploads for views first discovered in encoder bindings before the replay.
+    if (linear_reads) [bound_linear_reads minusSet:linear_reads];
+    if (bound_linear_reads.count) {
+        id<MTLCommandBuffer> uploads = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> upload = [uploads blitCommandEncoder];
+        for (HvObject *linear in bound_linear_reads) copy_linear_pixels(upload, linear, NO);
+        [upload endEncoding];
+        [uploads commit];
+    }
+    if (bound_linear_writes.count) {
+        if (linear_writes) [linear_writes unionSet:bound_linear_writes];
+        else linear_writes = bound_linear_writes;
+    }
+    bound_linear_reads = nil;
+    bound_linear_writes = nil;
     if (linear_writes.count) {
         id<MTLBlitCommandEncoder> back = [cb blitCommandEncoder];
         for (HvObject *linear in linear_writes) copy_linear_pixels(back, linear, YES);
