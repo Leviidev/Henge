@@ -193,6 +193,11 @@ struct SessionView: View {
         .onChange(of: confirmStop) { showing in
             if showing { HardwareKeys.releaseAll(); StickyKeys.shared.releaseAll() }
         }
+        /// An external display connecting or disconnecting changes the screen macOS should
+        /// use, so restart the session at the new resolution.
+        .onChange(of: display.externalScreenSize) { _, _ in
+            bootAttempt += 1
+        }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             HardwareMouse.shared.start()
@@ -598,13 +603,16 @@ struct SessionView: View {
         JITBootstrap.releaseLingeringDebugger()
         Sharing.prepare()
         EngineTuning.apply()
-        henge_vm_set_display(UInt32(mac.screen.width), UInt32(mac.screen.height))
+        // When an external display is showing the Mac, start macOS at that screen's
+        // native resolution so the desktop fills it; otherwise use the Mac's saved size.
+        let screenSize = display.externalScreenSize ?? CGSize(width: mac.screen.width, height: mac.screen.height)
+        henge_vm_set_display(UInt32(screenSize.width), UInt32(screenSize.height))
         if mac.isRetina {
             henge_vm_set_display_mm(UInt32(Device.retinaMM.width), UInt32(Device.retinaMM.height))
         } else {
             henge_vm_set_display_mm(0, 0)
         }
-        HengeLog.log("session", "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)")
+        HengeLog.log("session", "screen \(Int(screenSize.width))x\(Int(screenSize.height)) external \(display.externalScreenSize != nil ? "yes" : "no") retina \(mac.isRetina)")
         if mac.reportHostIdentity == true {
             let modelID = Device.snappedModelIdentifier(forOS: mac.osName)
             henge_vm_set_identity(Device.chipName, Device.marketingName,
