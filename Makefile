@@ -279,3 +279,8 @@ $(B)/test_device_identity: ios/Henge/DeviceIdentity.swift tests/test_device_iden
 test-identity: $(B)/test_device_identity
 	$(B)/test_device_identity
 .PHONY: test-identity
+
+# What one replay submit costs, with no guest: hand-built execs, timed. Needs a
+# GPU, so not in `make test` (as test_pvg_lifecycle is not).
+$(B)/test_pvg_replay_cost: tests/test_pvg_replay_cost.m $(ENGINE) $(DEV)
+	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -o $@
