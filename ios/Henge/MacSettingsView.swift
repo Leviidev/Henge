@@ -7,9 +7,14 @@ struct MacSettingsView: View {
     @State private var mac: VirtualMac
     @State private var confirmDelete = false
     @State private var movingExport = false
+    @State private var askingAboutAccount = false
     @AppStorage("henge.cpus") private var cpus = 4
 
     init(mac: VirtualMac) { _mac = State(initialValue: mac) }
+
+    private var accountSheet: some View {
+        AccountCompatibilitySheet { save() }
+    }
 
     var body: some View {
         ScrollView {
@@ -74,6 +79,24 @@ struct MacSettingsView: View {
                 .padding(17)
                 .deskCard()
 
+                DeskHeading("Apple Account")
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle(isOn: Binding(get: { AccountCompatibility.isAccepted }, set: { wantsAccount in
+                        if wantsAccount { askingAboutAccount = true } else { AccountCompatibility.isAccepted = false }
+                    })) {
+                        Text("Sign in to iCloud inside this Mac").font(.system(size: 16))
+                    }
+                    Text(AccountCompatibility.isAccepted
+                         ? "On. Apple's account services see this Mac as a real Mac. May breach Apple's terms and put the account at risk."
+                         : "Off. iCloud, the App Store and Family Sharing will not sign in from inside this Mac.")
+                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                    if AccountCompatibility.isAccepted {
+                        Text("Changes apply the next time this Mac starts.").font(.system(size: 13)).foregroundStyle(Desk.dim)
+                    }
+                }
+                .padding(17)
+                .deskCard()
+
                 if Device.fittingScreen.height != 1080 {
                     DeskHeading("Screen")
                     VStack(alignment: .leading, spacing: 12) {
@@ -131,6 +154,7 @@ struct MacSettingsView: View {
         .navigationTitle(mac.name)
         .navigationBarTitleDisplayMode(.inline)
         .onDisappear(perform: save)
+        .sheet(isPresented: $askingAboutAccount) { accountSheet }
         .fileMover(isPresented: $movingExport, file: machines.lastExport) { result in
             switch result {
             case .success: machines.lastExport = nil
