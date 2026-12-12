@@ -306,6 +306,8 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         cfg.mac_bt0[5] = (uint8_t)(mac[5] + 3);
     }
     if (c->installer) cfg.run_installer1 = cfg.run_installer2 = 1;
+    /* The chip About This Mac names (31 characters), when the host has a name for it. */
+    if (getenv("HV_SOC_NAME") && *getenv("HV_SOC_NAME")) cfg.soc_name = getenv("HV_SOC_NAME");
     if (getenv("HV_RUN_INSTALLER")) { /* experiment: "a,b" for the two installer words */
         unsigned a = 0, b2 = 0;
         sscanf(getenv("HV_RUN_INSTALLER"), "%u,%u", &a, &b2);
