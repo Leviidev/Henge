@@ -282,6 +282,13 @@ test-jit-advice: $(B)/test_jit_advice
 	$(B)/test_jit_advice
 .PHONY: test-jit-advice
 
+# henge-jit.js (run by StikDebug and the built-in helper) against a scripted debugserver, under the system's JavaScriptCore.
+JSC = /System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc
+
+test-jit-script:
+	$(JSC) tests/test_jit_script.js
+.PHONY: test-jit-script
+
 # The host identity table and the icon-snapping for the guest's About This Mac.
 $(B)/test_device_identity: ios/Henge/DeviceIdentity.swift tests/test_device_identity.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@
