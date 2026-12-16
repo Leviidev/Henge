@@ -22,7 +22,9 @@
 #include "audio_mac.h"
 #include "dispatch.h"
 #include "dt_fixup.h"
+#include "legacy_vmm.h"
 #include "net_slirp.h"
+#include "platform.h"
 #include "sysreg.h"
 
 static HvMachine m;
@@ -280,20 +282,46 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     if (getenv("HV_SLOW_MEM")) m.slow_mem = 1; /* debugging: every load and store through the helper */
     ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
     m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
-    HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed, .mac_en0 = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01},
-                       .serial = c->serial, .model = c->model, .soc_name = c->soc_name};
+    uint8_t mac[6];
+    if (c->has_mac_en0) memcpy(mac, c->mac_en0, 6);
+    else hv_platform_mac_from_ecid(c->ecid, mac);
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, c->ecid, mac, c->serial);
+    if (c->model && *c->model) hv_platform_model(&id, c->model);
+    if (c->product_name && *c->product_name)
+        snprintf(id.product_name, sizeof id.product_name, "%s", c->product_name);
+    if (c->soc_name && *c->soc_name)
+        snprintf(id.soc_name, sizeof id.soc_name, "%s", c->soc_name);
+    if (c->mlb && hv_platform_mlb_valid(c->mlb) && strncmp(c->mlb, id.serial, 5) == 0)
+        snprintf(id.mlb, sizeof id.mlb, "%s", c->mlb);
+    HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed,
+                       .serial = id.serial, .model = id.model, .mlb = id.mlb, .soc_name = id.soc_name};
+    memcpy(cfg.mac_en0, mac, 6);
+    if (c->has_mac_en0) {
+        memcpy(cfg.mac_en1, mac, 6);
+        cfg.mac_en1[5] = (uint8_t)(mac[5] + 1);
+        memcpy(cfg.mac_wifi0, mac, 6);
+        cfg.mac_wifi0[5] = (uint8_t)(mac[5] + 2);
+        memcpy(cfg.mac_bt0, mac, 6);
+        cfg.mac_bt0[5] = (uint8_t)(mac[5] + 3);
+    }
     if (c->installer) cfg.run_installer1 = cfg.run_installer2 = 1;
     if (getenv("HV_RUN_INSTALLER")) { /* experiment: "a,b" for the two installer words */
         unsigned a = 0, b2 = 0;
         sscanf(getenv("HV_RUN_INSTALLER"), "%u,%u", &a, &b2);
         cfg.run_installer1 = a, cfg.run_installer2 = b2;
     }
-    static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
     if (hv_vmapple_create(&board, &m, cpus, (c->ram_mb ? c->ram_mb : 2048) << 20, &disk, &aux, &cfg, mac) != 0)
         return fail(err, errlen, "Cannot build the machine (not enough memory for the guest's RAM?).");
     if (hv_vmapple_load_rom(&board, c->rom) != 0) return fail(err, errlen, "Cannot read the ROM (AVPBooter.vmapple2.bin).");
     hv_vmapple_reset_cpu(&board);
-    dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, c->product_name, c->model_id);
+    int account_compat = c->account_compat && !c->installer;
+    if (getenv("HV_ACCOUNT_COMPAT")) account_compat = !c->installer; /* bring-up and tests */
+    if (account_compat) hv_legacy_vmm_configure(&m);
+    hv_dt_fixup_set_identity(c->installer ? NULL : &id);
+    dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM,
+                                                     c->product_name && *c->product_name ? c->product_name : id.product_name,
+                                                     c->model_id && *c->model_id ? c->model_id : id.model);
     if (dt_fixup_on) hv_dt_fixup_run();
     if (board.net && !c->no_net) {
         if (hv_net_attach(&m, board.net) != 0) fprintf(stderr, "hengevm: user-mode network unavailable\n");
@@ -329,6 +357,10 @@ void hv_vm_destroy(void) {
     hv_net_detach();
     net_on = 0;
     hv_audio_detach();
+    /* The identity scan reads guest RAM from its own thread: it must be gone
+       before the RAM is, even when the guest never drew a frame to stop it. */
+    hv_dt_fixup_join();
+    dt_fixup_on = 0;
     hv_vmapple_destroy(&board);
     hv_disk_close(&disk);
     hv_disk_close(&aux);
@@ -681,8 +713,11 @@ static void move_now(void *ctx) {
     if (atomic_load(&input_stopping)) return;
     int64_t packed = (int64_t)(intptr_t)ctx;
     int32_t dx = (int32_t)(packed >> 32), dy = (int32_t)packed;
-    if (dx) hv_virtio_input_send(board.mouse, HV_EV_REL, HV_REL_X, dx);
-    if (dy) hv_virtio_input_send(board.mouse, HV_EV_REL, HV_REL_Y, dy);
+    /* Always both axes. macOS's virtio mouse keeps the last value of an axis a report leaves out,
+       so a report without X or Y moved the pointer by the previous amount again (the pointer kept drifting the
+       last way it went while a page scrolled). */
+    hv_virtio_input_send(board.mouse, HV_EV_REL, HV_REL_X, dx);
+    hv_virtio_input_send(board.mouse, HV_EV_REL, HV_REL_Y, dy);
     hv_virtio_input_send(board.mouse, HV_EV_SYN, 0, 0);
 }
 
@@ -691,10 +726,16 @@ void hv_vm_mouse_move(int dx, int dy) {
     dispatch_async_f(pointer_queue(), (void *)(intptr_t)packed, move_now);
 }
 
+static void zero_motion(void) { /* see move_now: a report must say "no motion", or the last motion repeats */
+    hv_virtio_input_send(board.mouse, HV_EV_REL, HV_REL_X, 0);
+    hv_virtio_input_send(board.mouse, HV_EV_REL, HV_REL_Y, 0);
+}
+
 static void left_update(void) {
     int down = left_user || left_click;
     if (down == left_sent) return;
     left_sent = down;
+    zero_motion();
     hv_virtio_input_send(board.mouse, HV_EV_KEY, HV_BTN_LEFT, down);
     hv_virtio_input_send(board.mouse, HV_EV_SYN, 0, 0);
 }
@@ -718,6 +759,7 @@ static void button_now(void *ctx) {
             rctrl_hold(&rctrl_click, 0);
         }
     } else if (button == 2) {
+        zero_motion();
         hv_virtio_input_send(board.mouse, HV_EV_KEY, HV_BTN_MIDDLE, down);
         hv_virtio_input_send(board.mouse, HV_EV_SYN, 0, 0);
     }
@@ -732,14 +774,25 @@ void hv_vm_mouse_button(int button, int down) {
 static void wheel(uint16_t axis, int amount) {
     while (amount) {
         int piece = amount > 100 ? 100 : amount < -100 ? -100 : amount;
+        zero_motion();
         hv_virtio_input_send(board.mouse, HV_EV_REL, axis, piece);
         hv_virtio_input_send(board.mouse, HV_EV_SYN, 0, 0);
         amount -= piece;
     }
 }
 
-void hv_vm_mouse_wheel(int dy) { wheel(HV_REL_WHEEL, dy); }
-void hv_vm_mouse_hwheel(int dx) { wheel(HV_REL_HWHEEL, dx); }
+/* The wheel goes through the pointer queue too, so its events stay in order with motion and buttons. */
+static void wheel_now(void *ctx) {
+    if (atomic_load(&input_stopping)) return;
+    int64_t packed = (int64_t)(intptr_t)ctx;
+    wheel((uint16_t)(packed & 0xffff), (int32_t)(packed >> 32));
+}
+static void wheel_async(uint16_t axis, int amount) {
+    int64_t packed = (int64_t)((uint64_t)(uint32_t)amount << 32 | axis);
+    dispatch_async_f(pointer_queue(), (void *)(intptr_t)packed, wheel_now);
+}
+void hv_vm_mouse_wheel(int dy) { wheel_async(HV_REL_WHEEL, dy); }
+void hv_vm_mouse_hwheel(int dx) { wheel_async(HV_REL_HWHEEL, dx); }
 
 void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms) {
     if (x < 0) x = 0;
