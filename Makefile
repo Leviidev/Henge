@@ -13,7 +13,7 @@ METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -frame
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_pvg_hash \
-        $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm
+        $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm $(B)/test_usb_bounds $(B)/test_virtio_bounds
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -126,6 +126,12 @@ $(B)/test_serial: tests/test_serial.c devices/serial.c devices/serial.h | $(B)
 
 $(B)/test_legacy_vmm: tests/test_legacy_vmm.c host/legacy_vmm.h $(ENGINE) | $(B)
 	$(CC) $(CFLAGS) tests/test_legacy_vmm.c $(ENGINE) -o $@
+# The USB controller and the USB device port, on requests that do not fit.
+$(B)/test_usb_bounds: tests/test_usb_bounds.c $(ENGINE) $(DEV)
+	$(CC) $(CFLAGS) $^ $(METAL_LIBS) -o $@
+# The virtio devices, the guest's network and the interrupt controller, on rings, lengths and offsets that do not fit.
+$(B)/test_virtio_bounds: tests/test_virtio_bounds.c $(ENGINE) $(DEV) $(B)/net_slirp.o $(B)/dns_proxy.o
+	$(CC) $(CFLAGS) $^ $(SLIRP_LIBS) $(METAL_LIBS) -o $@
 $(B)/test_%: tests/test_%.c tests/%_programs.S tests/harness.S tests/harness.h $(ENGINE)
 	$(CC) $(CFLAGS) -Itests tests/test_$*.c tests/$*_programs.S tests/harness.S $(ENGINE) -o $@
 
