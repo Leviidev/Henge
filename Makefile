@@ -13,7 +13,8 @@ METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -frame
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_pvg_hash \
-        $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm
+        $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm \
+        $(B)/test_share_bounds $(B)/test_restore_bounds $(B)/test_libusb_bounds $(B)/test_dns_bounds
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -294,3 +295,17 @@ test-identity: $(B)/test_device_identity
 # GPU, so not in `make test` (as test_pvg_lifecycle is not).
 $(B)/test_pvg_replay_cost: tests/test_pvg_replay_cost.m $(ENGINE) $(DEV)
 	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -o $@
+
+# The shared folder's server over its Unix socket. A quiet connection is dropped sooner here than in the app.
+$(B)/test_share_bounds: tests/test_share_bounds.c host/share.c host/share.h $(wildcard devices/*.h core/*.h) | $(B)
+	$(CC) $(CFLAGS) -DHV_SHARE_QUIET_SECONDS=5 tests/test_share_bounds.c host/share.c -o $@
+# The restore libraries, on replies a guest might give.
+$(B)/test_restore_bounds: tests/test_restore_bounds.c $(B)/mac-restore/libhengerestore.a host/usb_host.h devices/virtio_usb.h | $(B)
+	$(CC) $(CFLAGS) -DHAVE_MBEDTLS $(addprefix -isystem third_party/,. mbedtls/include restore_config curl_include libplist/include libimobiledevice-glue/include libusbmuxd/include libimobiledevice/include libimobiledevice libirecovery/include libtatsu/include) \
+	  tests/test_restore_bounds.c $(B)/mac-restore/libhengerestore.a -lz -framework Foundation -framework CFNetwork -framework Security -framework SystemConfiguration -o $@
+# The libusb stand-in, over a USB port whose guest the test plays.
+$(B)/test_libusb_bounds: tests/test_libusb_bounds.c $(ENGINE) $(DEV) $(B)/libusb_shim.o $(B)/usb_host.o
+	$(CC) $(CFLAGS) -Ithird_party $^ $(METAL_LIBS) -o $@
+# The DNS proxy, on packets whose lengths do not agree.
+$(B)/test_dns_bounds: tests/test_dns_bounds.c $(ENGINE) $(DEV) $(B)/dns_proxy.o
+	$(CC) $(CFLAGS) $^ $(METAL_LIBS) -o $@
