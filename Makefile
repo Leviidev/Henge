@@ -13,7 +13,7 @@ METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -frame
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_pvg_hash \
-        $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm
+        $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm $(B)/test_metallib_bounds
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -294,3 +294,21 @@ test-identity: $(B)/test_device_identity
 # GPU, so not in `make test` (as test_pvg_lifecycle is not).
 $(B)/test_pvg_replay_cost: tests/test_pvg_replay_cost.m $(ENGINE) $(DEV)
 	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -o $@
+
+# The Metal library reader, on crafted libraries.
+$(B)/test_metallib_bounds: tests/test_metallib_bounds.c devices/metallib.c devices/metallib.h | $(B)
+	$(CC) $(CFLAGS) tests/test_metallib_bounds.c devices/metallib.c -o $@
+
+# The graphics device's checks on what the guest sends. These need a GPU or a Mac's screen,
+# or belong with those that do, so not in `make test`.
+# pvg_metal.m is part of this test, over a stand-in for the device below it.
+$(B)/test_graphics_bounds: tests/test_graphics_bounds.m tests/fuzz_pipelines.m tests/fuzz_pipelines.h devices/pvg_metal.m $(B)/metallib.o $(B)/pvg_hash.o devices/*.h core/*.h host/*.h | $(B)
+	$(CC) $(CFLAGS) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations tests/test_graphics_bounds.m tests/fuzz_pipelines.m $(B)/metallib.o $(B)/pvg_hash.o $(METAL_LIBS) -o $@
+# pvg_lite.c is part of this test, over a stand-in for its Metal side.
+$(B)/test_graphics_rings: tests/test_graphics_rings.c devices/pvg_lite.c $(ENGINE) $(B)/gicv3.o devices/*.h core/*.h host/*.h | $(B)
+	$(CC) $(CFLAGS) tests/test_graphics_rings.c $(ENGINE) $(B)/gicv3.o -framework CoreFoundation -o $@
+# pvg_mac.m is part of this test, built as pvg_mac.o is.
+$(B)/test_mac_screenshot: tests/test_mac_screenshot.m devices/pvg_mac.m $(ENGINE) $(DEV) devices/*.h core/*.h host/*.h | $(B)
+	$(CC) -fobjc-arc -O2 -g -Wall -Wno-nullability-completeness -mmacosx-version-min=15.2 -Icore -Ihost -Idevices -c tests/test_mac_screenshot.m -o $@.o
+	$(CC) $@.o $(ENGINE) $(DEV) $(METAL_LIBS) \
+	  -framework AppKit -framework ParavirtualizedGraphics -o $@
