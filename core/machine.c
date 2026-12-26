@@ -17,11 +17,17 @@ extern void hv_helper_thunk(void);
 extern void hv_chain_thunk(void);
 extern void hv_ijc_thunk(void);
 extern void hv_xjump_thunk(void);
+extern void hv_slow_thunk(void);
+extern void hv_exit_thunk(void);
+extern void hv_chain_slot_thunk(void);
+extern void hv_xjump_slot_thunk(void);
+extern void hv_ijc_miss_thunk(void);
+extern void hv_ret_miss_thunk(void);
 
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_COMPACT"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -103,11 +109,14 @@ static int init_rest(HvMachine *m) {
        costs ~13% of the code (Mac 2026-11-09: 296-300 against 259-261 bytes a block), and the phone's code cache
        fills every 40-60 s: worth a phone A/B (HV_RECHECK 0 vs 1 over a login), not a Mac one (~7K such accesses/s). */
     hv_knob[HV_K_RECHECK] = getenv("HV_RECHECK") ? atoi(getenv("HV_RECHECK")) : 1;
-    /* As many blocks as the region holds (a block is at least ~160 bytes of
-       code), so the region filling, not this table, is what flushes; two
+    /* On unless asked: what a block does only when something is not as usual (a TLB miss, an exit not chained yet)
+       is a few words that say what to do, for code shared by all blocks (put_island): 188 bytes a block over a
+       macOS 15.6.1 start, where it was 308 (Mac, 2026-12-27). */
+    hv_knob[HV_K_COMPACT] = getenv("HV_COMPACT") ? atoi(getenv("HV_COMPACT")) : 1;
+    /* As many blocks as the region holds, so the region filling, not this table, is what flushes; two
        chainable exits each at most. Untouched entries cost nothing. */
     size_t bytes = m->jit.capacity * sizeof(uint32_t);
-    m->max_blocks = (uint32_t)(bytes / 160 < 4096 ? 4096 : bytes / 160);
+    m->max_blocks = (uint32_t)(bytes / 128 < 4096 ? 4096 : bytes / 128);
     m->max_slots = m->max_blocks * 2;
     m->blocks = calloc(m->max_blocks, sizeof(HvBlock));
     if (!m->blocks) return -1;
@@ -121,6 +130,8 @@ static int init_rest(HvMachine *m) {
     m->slot_xa = calloc(m->max_slots, sizeof *m->slot_xa);
     m->slot_xpa = calloc(m->max_slots, sizeof *m->slot_xpa);
     m->slot_xnext = calloc(m->max_slots, sizeof *m->slot_xnext);
+    m->slot_info = calloc(m->max_slots, sizeof *m->slot_info);
+    if (!m->slot_info) return -1;
     if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa || !m->slot_xnext) return -1;
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
         HvPerCpu *p = &m->percpu[i];
@@ -409,6 +420,7 @@ void hv_machine_free(HvMachine *m) {
     free(m->slot_xa);
     free(m->slot_xpa);
     free(m->slot_xnext);
+    free(m->slot_info);
     if (m->locks_initialized) {
         pthread_mutex_destroy(&m->big_mu);
         pthread_cond_destroy(&m->big_cv);
@@ -647,6 +659,14 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->chain_thunk = (uint64_t)hv_chain_thunk;
     cpu->ijc_thunk = (uint64_t)hv_ijc_thunk;
     cpu->xjump_thunk = (uint64_t)hv_xjump_thunk;
+    cpu->slow_thunk = (uint64_t)hv_slow_thunk;
+    cpu->exit_thunk = (uint64_t)hv_exit_thunk;
+    cpu->chain_slot_thunk = (uint64_t)hv_chain_slot_thunk;
+    cpu->xjump_slot_thunk = (uint64_t)hv_xjump_slot_thunk;
+    cpu->ijc_miss_thunk = (uint64_t)hv_ijc_miss_thunk;
+    cpu->ret_miss_thunk = (uint64_t)hv_ret_miss_thunk;
+    cpu->slot_info = (uint64_t)(uintptr_t)m->slot_info;
+    cpu->slots = (uint64_t)(uintptr_t)m->slots;
     cpu->el = 1;
     cpu->spsel = 1;
     cpu->daif = HV_PSTATE_DAIF;
