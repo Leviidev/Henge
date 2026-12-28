@@ -2092,13 +2092,9 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                     need = 1;
             }
             if (i == g->first) continue;
-            if (e->gid[i] >= 0 && e->gid[i] != (int)k && e->grp[e->gid[i]].live) {
-                need = 1;
-                break;
-            }
             HvInsnKind kind = hv_classify(insn);
             if (kind == HV_INSN_MEMORY) {
-                if (e->gid[i] < 0) need = 1;
+                if (e->gid[i] != (int)k) need = 1;
             } else if (kind == HV_INSN_LOAD_LITERAL || kind == HV_INSN_PAC) {
                 need = 1;
             } else if (kind == HV_INSN_PCREL) {
@@ -2114,6 +2110,8 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                             if (r == 15 || r == 18 || r == 28) need = 1;
                         }
                 }
+            } else if (kind != HV_INSN_PREFETCH) {
+                need = 1;
             }
         }
         g->need_slot = (uint8_t)need;

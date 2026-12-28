@@ -385,6 +385,12 @@ PROGRAM groups
     ldr x19, [x28, #16]
 1:  ldp x19, x20, [sp, #0x10]
     ldp x29, x30, [sp], #0x20
+    // Intervening single-access load on another base (dead 1-access group) between two members of x12's group.
+    add x12, x0, #0x100
+    str x1, [x12, #0]
+    ldr x14, [sp, #0]
+    str x2, [x12, #8]
+    add x14, x14, x1
     // Base overwritten by a load in the group.
     ldr x12, [x12, #-8]
 END groups
