@@ -192,6 +192,16 @@ void hv_jit_ring(HvJitRegion *region, uint32_t nseg) {
     hv_jit_reset(region);
 }
 
+uint32_t hv_jit_evict_seg(HvJitRegion *region, uint32_t k) {
+    size_t seg = region->seg_words;
+    if (k >= region->nseg) k = 0;
+    region->wrapped = 1;
+    region->used = (size_t)k * seg;
+    region->end = (size_t)(k + 1) * seg;
+    region->seg_epoch[k]++;
+    return k;
+}
+
 uint32_t hv_jit_evict_next(HvJitRegion *region) {
     size_t seg = region->seg_words, total = seg * region->nseg;
     uint32_t k;

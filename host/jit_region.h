@@ -67,6 +67,8 @@ void hv_jit_ring(HvJitRegion *region, uint32_t nseg);
 /* The ring is full: take back the oldest segment for the next reservations and return its index. Its code must be
    unreachable before anything runs again (the caller has every CPU stopped). */
 uint32_t hv_jit_evict_next(HvJitRegion *region);
+/* Take back a chosen segment `seg` (heat-aware eviction) and point the next reservations at it. */
+uint32_t hv_jit_evict_seg(HvJitRegion *region, uint32_t seg);
 /* Instructions from base that may hold code: for diagnostics that scan or bound the region. */
 size_t hv_jit_extent(const HvJitRegion *region);
 

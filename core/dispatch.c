@@ -54,6 +54,10 @@ void hv_flush_blocks(HvMachine *m) {
     m->nxchained = 0;
     m->slot_trash_head = 0;
     memset(m->tseg_head, 0, sizeof m->tseg_head);
+    memset(m->seg_tchains, 0, sizeof m->seg_tchains);
+    memset(m->seg_hits, 0, sizeof m->seg_hits);
+    memset(m->seg_age, 0, sizeof m->seg_age);
+    m->evict_seq = 0;
     for (int i = 0; i < HV_JIT_MAX_SEGS; i++) m->seg_slots_len[i] = 0;
     for (int i = 0; i < m->nram; i++) memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead); /* slots restart from 0 */
     hv_jit_reset(&m->jit);
@@ -81,16 +85,45 @@ void hv_evict_blocks(HvMachine *m) {
         return;
     }
     uint64_t t0 = mach_absolute_time();
-    uint32_t seg = hv_jit_evict_next(r);
+    uint32_t seg;
+    if (r->nseg >= 4) {
+        if (!m->evict_seq) {
+            for (uint32_t i = 0; i < r->nseg; i++) m->seg_age[i] = i;
+            m->evict_seq = r->nseg;
+        }
+        /* Pick the coldest segment among the oldest half (protects hot kernel/dyld/WebKit segments
+           from strict-FIFO thrashing while giving newly-filled segments time to warm up). */
+        uint32_t min_age = r->nseg / 2;
+        seg = 0;
+        uint64_t best_score = ~0ull;
+        uint32_t best_age = ~0u;
+        for (uint32_t s = 0; s < r->nseg; s++) {
+            if (m->evict_seq - m->seg_age[s] < min_age) continue;
+            uint64_t score = m->seg_hits[s] + (uint64_t)m->seg_tchains[s] * 4ull;
+            if (score < best_score || (score == best_score && m->seg_age[s] < best_age)) {
+                best_score = score;
+                best_age = m->seg_age[s];
+                seg = s;
+            }
+        }
+        for (uint32_t s = 0; s < r->nseg; s++) m->seg_hits[s] >>= 1;
+        m->seg_hits[seg] = 0;
+        m->seg_tchains[seg] = 0;
+        m->seg_age[seg] = ++m->evict_seq;
+        hv_jit_evict_seg(r, seg);
+    } else {
+        seg = hv_jit_evict_next(r);
+        m->seg_tchains[seg] = 0;
+    }
     const uint32_t *lo = r->base + (size_t)seg * r->seg_words, *hi = lo + r->seg_words;
 #define GONE(p) ((const uint32_t *)(uintptr_t)(p) >= lo && (const uint32_t *)(uintptr_t)(p) < hi)
     m->stats.evictions++;
     reset_retrans();
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i]) {
-            hv_ijc_reset(m->cpus[i], 0);
-            hv_ijc_reset(m->cpus[i], 1);
-            hv_ret_clear(m->cpus[i]);
+            /* Clear only entries pointing into the evicted segment [lo, hi), keeping the
+               surviving segments' branch and return predictions warm and leaving zero stale pointers. */
+            hv_ijc_drop_code_range(m->cpus[i], lo, hi);
             memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
         }
     /* Phase 0: drop only the blocks in the evicted segment and unlink them from the hash table. */
@@ -331,6 +364,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     uint32_t gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     HvBlock *b = find(m, h, va, pa, flags, gen);
     if (b) {
+        if (m->jit.seg_words) __atomic_add_fetch(&m->seg_hits[hv_jit_seg_of(m, b->code)], 1, __ATOMIC_RELAXED);
         jc[j].va = va, jc[j].b = b;
         return b;
     }

@@ -275,6 +275,9 @@ typedef struct HvMachine {
     uint8_t *slot_tseg;
     uint32_t *slot_tprev, *slot_tnext;
     uint32_t tseg_head[HV_JIT_MAX_SEGS];
+    uint32_t seg_tchains[HV_JIT_MAX_SEGS]; /* live incoming chained exits per target JIT segment */
+    uint32_t seg_age[HV_JIT_MAX_SEGS], evict_seq;
+    uint64_t seg_hits[HV_JIT_MAX_SEGS];    /* recent block resolution hits per JIT segment (decayed on eviction) */
     uint32_t *seg_slots[HV_JIT_MAX_SEGS];
     uint32_t seg_slots_len[HV_JIT_MAX_SEGS], seg_slots_cap[HV_JIT_MAX_SEGS];
     uint32_t slot_trash_head; /* lock-free singly linked list through slot_xnext for aborted/discarded translations */
@@ -364,6 +367,7 @@ static inline void hv_slot_tlist_insert(HvMachine *m, uint32_t tseg, uint32_t id
     if (old_head) m->slot_tprev[old_head - 1] = idx + 1u;
     m->tseg_head[tseg] = idx + 1u;
     m->slot_tseg[idx] = (uint8_t)(tseg + 1u);
+    m->seg_tchains[tseg]++;
 }
 
 static inline void hv_slot_tlist_unlink(HvMachine *m, uint32_t idx) {
@@ -374,6 +378,7 @@ static inline void hv_slot_tlist_unlink(HvMachine *m, uint32_t idx) {
     if (prev) m->slot_tnext[prev - 1] = next;
     else if (m->tseg_head[tseg] == idx + 1u) m->tseg_head[tseg] = next;
     if (next) m->slot_tprev[next - 1] = prev;
+    if (m->seg_tchains[tseg]) m->seg_tchains[tseg]--;
     m->slot_tseg[idx] = 0;
     m->slot_tprev[idx] = 0;
     m->slot_tnext[idx] = 0;
