@@ -1072,6 +1072,8 @@ static void stash_drop(HvPerCpu *p, int asid) {
    (never an addend), so a restore racing it reads each entry whole or with a tag gone. */
 static void stash_drop_va(HvPerCpu *p, uint64_t va, int asid) {
     uint64_t pg = va & 0x00ffffffffffffffull & ~(uint64_t)PAGE_MASK; /* tagged addresses: by the low 56 bits */
+    uint32_t idx = (uint32_t)(pg >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+    int tmajor = hv_tlb_tmajor;
     for (int i = 0; i < HV_STASHES; i++) {
         HvTlbStash *s = &p->stash[i];
         uint64_t t = __atomic_load_n(&s->ttbr0, __ATOMIC_SEQ_CST);
@@ -1079,6 +1081,9 @@ static void stash_drop_va(HvPerCpu *p, uint64_t va, int asid) {
         uint32_t n = __atomic_load_n(&s->n, __ATOMIC_RELAXED);
         if (n > HV_STASH_CAP) n = HV_STASH_CAP;
         for (uint32_t k = 0; k < n; k++) {
+            uint16_t code = __atomic_load_n(&s->slot[k], __ATOMIC_RELAXED);
+            uint32_t sidx = tmajor ? (code & (HV_TLB_SIZE - 1)) : (code >> 2);
+            if (sidx != idx) continue;
             HvTlbEntry *e = &s->ent[k];
             uint64_t rt = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED), wt = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED),
                      xt = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
@@ -1095,6 +1100,9 @@ static void stash_drop_va(HvPerCpu *p, uint64_t va, int asid) {
 /* stash_drop_va for npages pages from va, in one pass. */
 static void stash_drop_range(HvPerCpu *p, uint64_t va, uint64_t npages, int asid) {
     uint64_t lo = va & 0x00ffffffffffffffull & ~(uint64_t)PAGE_MASK, span = npages << HV_TLB_PAGE_BITS;
+    uint32_t idx0 = (uint32_t)(lo >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+    int filter_idx = npages < HV_TLB_SIZE;
+    int tmajor = hv_tlb_tmajor;
     for (int i = 0; i < HV_STASHES; i++) {
         HvTlbStash *s = &p->stash[i];
         uint64_t t = __atomic_load_n(&s->ttbr0, __ATOMIC_SEQ_CST);
@@ -1102,6 +1110,11 @@ static void stash_drop_range(HvPerCpu *p, uint64_t va, uint64_t npages, int asid
         uint32_t n = __atomic_load_n(&s->n, __ATOMIC_RELAXED);
         if (n > HV_STASH_CAP) n = HV_STASH_CAP;
         for (uint32_t k = 0; k < n; k++) {
+            uint16_t code = __atomic_load_n(&s->slot[k], __ATOMIC_RELAXED);
+            if (filter_idx) {
+                uint32_t sidx = tmajor ? (code & (HV_TLB_SIZE - 1)) : (code >> 2);
+                if (((sidx - idx0) & (HV_TLB_SIZE - 1)) >= npages) continue;
+            }
             HvTlbEntry *e = &s->ent[k];
             uint64_t rt = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED), wt = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED),
                      xt = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
