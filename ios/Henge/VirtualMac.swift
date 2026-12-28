@@ -140,6 +140,8 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     var screenHeight: Int?
     /// m4 fork: the iPad's own panel at Retina density. On by default on iPad, for Macs that never chose.
     var retina: Bool?
+    /// Fill the screen on an iPhone Duo's inner display instead of keeping a strip for the status bar and controls.
+    var fillScreen: Bool?
     /// About This Mac reports the device Henge runs on (its name and chip) instead of the
     /// virtual Mac. nil/false: the vmapple identity. Applied at the next boot.
     var reportHostIdentity: Bool?
@@ -155,8 +157,13 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     var hardwareMLB: String?
     var hardwareMacAddress: String?
 
-    var isRetina: Bool { Device.isPad && (retina ?? false) }
-    var screen: (width: Int, height: Int) { isRetina ? Device.retinaScreen : (screenWidth ?? 1920, screenHeight ?? 1080) }
+    var isRetina: Bool {
+        if Device.largeScreen { return retina ?? true }
+        return Device.isPad && (retina ?? false)
+    }
+    var screen: (width: Int, height: Int) {
+        isRetina ? Device.retinaScreen(fill: fillScreen ?? true) : (screenWidth ?? 1920, screenHeight ?? 1080)
+    }
     var aspect: CGFloat { CGFloat(screen.width) / CGFloat(screen.height) }
 
     var directory: URL { Machines.directory(for: id) }
