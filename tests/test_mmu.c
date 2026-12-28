@@ -474,6 +474,109 @@ int main(void) {
         hv_knob[HV_K_WALKLOG] = 1;
     }
 
+    /* L2 walk cache (HV_WALK_CACHE): differential check against uncached walks across
+       granules, hierarchical table permissions (HPD=0 vs HPD=1), TTBR switches, and TLBIs. */
+    {
+        int saved_wc = hv_knob[HV_K_WALKCACHE];
+        hv_knob[HV_K_WALKCACHE] = 1;
+        hv_cpu_reset(&cpu, &m);
+        pt_next = 0;
+        uint64_t r0a = alloc_table(), r0b = alloc_table(), r1a = alloc_table();
+        cpu.sctlr_el1 |= 1;
+        cpu.mair_el1 = 0x00ff;
+        cpu.ttbr0_el1 = r0a;
+        cpu.ttbr1_el1 = r1a;
+        /* 16 KB granule, 48-bit TTBR0, 39-bit TTBR1, HPD0=0, HPD1=0. */
+        cpu.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32;
+        m.stats_interval = 1;
+
+        /* Map two pages in the same 32 MiB L2 region, one with APTable/UXNTable/PXNTable. */
+        map(r0a, 14, 48, 0x100004000ull, 3, 0x40004000ull | PAGE | AF | AP(1), 0);
+        map(r0a, 14, 48, 0x100008000ull, 3, 0x40008000ull | PAGE | AF | AP(1), 0);
+        map(r0a, 14, 48, 0x200004000ull, 3, 0x40014000ull | PAGE | AF | AP(1), (1ull << 59) | (1ull << 60) | (2ull << 61));
+        map(r0a, 14, 48, 0x200008000ull, 3, 0x40018000ull | PAGE | AF | AP(1), (1ull << 59) | (1ull << 60) | (2ull << 61));
+        map(r1a, 14, 39, 0xffffffc012340000ull, 3, 0x40020000ull | PAGE | AF, 0);
+        map(r1a, 14, 39, 0xffffffc012344000ull, 3, 0x40024000ull | PAGE | AF, 0);
+        /* Different user root mapping the same VA to a different PA. */
+        map(r0b, 14, 48, 0x100004000ull, 3, 0x50004000ull | PAGE | AF | AP(1), 0);
+
+        uint64_t hits0 = m.stats.wc_hits;
+        expect("wc prime L2", &cpu, 0x100004000ull, HV_ACC_READ, 0, 0x40004000ull, 0);
+        expect("wc hit same L2 region", &cpu, 0x100008000ull, HV_ACC_WRITE, 0, 0x40008000ull, 0);
+        checks++;
+        if (m.stats.wc_hits <= hits0) {
+            printf("  FAIL walk cache did not hit on second page in same L2 region\n");
+            failures++;
+        }
+
+        /* Hierarchical table permissions must survive in the cached L2 entry (HPD=0). */
+        expect("wc table perms prime (read ok)", &cpu, 0x200004000ull, HV_ACC_READ, 0, 0x40014000ull, 0);
+        expect("wc table perms cached (APTable RO)", &cpu, 0x200008000ull, HV_ACC_WRITE, 0, 0, HV_FSC_PERMISSION(3));
+        expect("wc table perms cached (UXNTable)", &cpu, 0x200008000ull, HV_ACC_EXEC, 0, 0, HV_FSC_PERMISSION(3));
+        expect("wc table perms cached (PXNTable)", &cpu, 0x200008000ull, HV_ACC_EXEC, 1, 0, HV_FSC_PERMISSION(3));
+
+        /* Enabling HPD0 must invalidate the cached table-permission bits via TCR change. */
+        cpu.tcr_el1 |= 1ull << 41;
+        expect("wc HPD0=1 allows write", &cpu, 0x200008000ull, HV_ACC_WRITE, 0, 0x40018000ull, 0);
+        expect("wc HPD0=1 allows EL0 exec", &cpu, 0x200008000ull, HV_ACC_EXEC, 0, 0x40018000ull, 0);
+        cpu.tcr_el1 &= ~(1ull << 41);
+
+        /* Kernel and prior-process user entries survive user TTBR0 switches via ttbr_base tagging. */
+        expect("wc re-prime r0a after TCR restore", &cpu, 0x100004000ull, HV_ACC_READ, 0, 0x40004000ull, 0);
+        expect("wc kernel prime", &cpu, 0xffffffc012340000ull, HV_ACC_READ, 1, 0x40020000ull, 0);
+        cpu.ttbr0_el1 = r0b;
+        hv_tlb_switch_user(&cpu, r0a, r0b);
+        expect("wc user switch sees new TTBR0", &cpu, 0x100004000ull, HV_ACC_READ, 0, 0x50004000ull, 0);
+        uint64_t khits = m.stats.wc_hits;
+        expect("wc kernel survives user switch", &cpu, 0xffffffc012344000ull, HV_ACC_READ, 1, 0x40024000ull, 0);
+        checks++;
+        if (m.stats.wc_hits <= khits) {
+            printf("  FAIL user switch cleared kernel walk cache entry\n");
+            failures++;
+        }
+        /* Switching back to r0a must still hit r0a's cached L2 entry. */
+        cpu.ttbr0_el1 = r0a;
+        hv_tlb_switch_user(&cpu, r0b, r0a);
+        uint64_t uhits = m.stats.wc_hits;
+        expect("wc r0a survives round-trip TTBR0 switch", &cpu, 0x100008000ull, HV_ACC_READ, 0, 0x40008000ull, 0);
+        checks++;
+        if (m.stats.wc_hits <= uhits) {
+            printf("  FAIL round-trip TTBR0 switch missed walk cache\n");
+            failures++;
+        }
+        cpu.ttbr0_el1 = r0b;
+        hv_tlb_switch_user(&cpu, r0a, r0b);
+
+        /* Repointing an L2 table descriptor + local VA TLBI or remote VA TLBI must see the new L3 table. */
+        uint64_t new_l3_a = alloc_table(), new_l3_b = alloc_table();
+        host(new_l3_a)[(0x100004000ull >> 14) & 0x7ff] = 0x60004000ull | PAGE | AF | AP(1);
+        host(new_l3_b)[(0x100004000ull >> 14) & 0x7ff] = 0x70004000ull | PAGE | AF | AP(1);
+        uint64_t *l2_ent = map(r0b, 14, 48, 0x100004000ull, 2, new_l3_a | 3, 0);
+        hv_tlb_flush_va_page(&cpu, 0x100004000ull, -1);
+        expect("wc local VA TLBI drops L2 entry", &cpu, 0x100004000ull, HV_ACC_READ, 0, 0x60004000ull, 0);
+        *l2_ent = new_l3_b | 3;
+        hv_tlbi_drop_remote_va(&cpu, 0x100004000ull, -1);
+        expect("wc remote VA TLBI bumps wc_gen", &cpu, 0x100004000ull, HV_ACC_READ, 0, 0x70004000ull, 0);
+
+        /* Differential check: cached vs uncached walks match across test VAs. */
+        static const uint64_t diff_vas[] = {0x100004000ull, 0x200008000ull, 0xffffffc012340000ull, 0xffffffc012344000ull};
+        for (int i = 0; i < 4; i++) {
+            HvWalk wc_w, raw_w;
+            hv_knob[HV_K_WALKCACHE] = 1;
+            hv_mmu_walk(&cpu, diff_vas[i], HV_ACC_READ, i >= 2 ? 1 : 0, &wc_w);
+            hv_knob[HV_K_WALKCACHE] = 0;
+            hv_mmu_walk(&cpu, diff_vas[i], HV_ACC_READ, i >= 2 ? 1 : 0, &raw_w);
+            hv_knob[HV_K_WALKCACHE] = 1;
+            checks++;
+            if (wc_w.pa != raw_w.pa || wc_w.fsc != raw_w.fsc || wc_w.r != raw_w.r || wc_w.w != raw_w.w || wc_w.x != raw_w.x) {
+                printf("  FAIL wc differential mismatch on va %llx\n", (unsigned long long)diff_vas[i]);
+                failures++;
+            }
+        }
+        m.stats_interval = 0;
+        hv_knob[HV_K_WALKCACHE] = saved_wc;
+    }
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
