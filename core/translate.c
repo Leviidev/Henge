@@ -246,10 +246,10 @@ static void put_ool(Emit *e, Ool o) {
    block's flags. Guest x0/x1 stay in their registers on the hit path, and
    nothing is stored: the target block just runs. A miss (or exit_req) saves
    x0/x1 and pc and leaves for the dispatcher, which fills the cache. */
-static void put_ijc_jump(Emit *e, int check) {
+static void put_ijc_jump_reg(Emit *e, int check, int src) {
     if (e->no_ijc) {
         put(e, STP_X(0, 1, 28, 0));
-        put(e, MOV_X(0, 15));
+        put(e, MOV_X(0, src));
         put(e, STR_X(0, 28, HV_CPU_PC));
         put(e, LDR_X(1, 28, HV_CPU_EXIT));
         put(e, BR_X(1));
@@ -260,13 +260,13 @@ static void put_ijc_jump(Emit *e, int check) {
     if (check) {
         put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 6); /* ldr w6, [x28, #exit_req] */
         to_exit = e->n;
-        put(e, 0x35000000u | 6);                            /* cbnz w6, exit (x15 still the VA) */
+        put(e, 0x35000000u | 6);                            /* cbnz w6, exit (src still holds the VA) */
     }
     /* The tag, VA ^ salt, also picks the slot (hv_ijc_index), so each address
        space's copy of shared library code gets its own slots. */
     uint32_t salt = HV_CPU_IJC_SALT + 8 * (e->flags & HV_BLOCK_EL1);
     put(e, LDR_X(6, 28, salt));
-    put(e, 0xca000000u | 6 << 16 | 15 << 5 | 15);           /* eor x15, x15, x6: the tag */
+    put(e, 0xca000000u | 6 << 16 | (uint32_t)src << 5 | 15); /* eor x15, src, x6: the tag */
     put(e, 0xca400000u | 15 << 16 | 16 << 10 | 15 << 5 | 7); /* eor x7, x15, x15, lsr #16 */
     put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);  /* eor x7, x7, x15, lsr #46 */
     put(e, UBFM_X(7, 7, 2, 2 + HV_IJC_BITS - 2));           /* ubfx x7, x7, #2, #bits - 1: the set */
@@ -302,9 +302,9 @@ static void put_ijc_jump(Emit *e, int check) {
     if (check) {
         uint32_t to_common = e->n;
         put(e, B_OP);
-        link_here(e, to_exit, p0);                          /* exit_req: x15 is the VA */
+        link_here(e, to_exit, p0);                          /* exit_req: src is the VA */
         put(e, STP_X(0, 1, 28, 0));
-        put(e, MOV_X(0, 15));
+        put(e, MOV_X(0, src));
         patch_branch(&e->w[to_common], (int64_t)e->n - to_common);
     }
     put(e, STR_X(0, 28, HV_CPU_PC));
@@ -313,6 +313,10 @@ static void put_ijc_jump(Emit *e, int check) {
     put(e, LDR_X(1, 28, HV_CPU_EXIT));
     put(e, BR_X(1));
     if (!p0) cold_off(e);
+}
+
+static void put_ijc_jump(Emit *e, int check) {
+    put_ijc_jump_reg(e, check, 15);
 }
 
 /* A direct branch to another page through hv_xjump_thunk (the cache lookup in
@@ -885,13 +889,15 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
         put_return(e);
         return;
     }
+    int src = 15;
     if (is_stolen(rn)) put(e, LDR_X(15, 28, slot_of(rn)));
-    else put(e, MOV_X(15, rn));                             /* 31 is XZR here */
+    else if (opc == 1 && rn == 30) put(e, MOV_X(15, 30));   /* BLR x30: save before put_call overwrites x30 */
+    else src = rn;                                          /* 31 is XZR here; skip hot mov x15, rn */
     if (opc == 1) {                                         /* BLR: after reading Rn */
-        if (use_ras(e)) put_call(e, pc + 4, 1);
+        if (use_ras(e)) put_call(e, pc + 4, src == 15);
         else put_lit(e, 30, pc + 4);
     }
-    put_ijc_jump(e, 1);
+    put_ijc_jump_reg(e, 1, src);
 }
 
 /* Loads and stores. A, T and U are borrowed host registers: A holds the guest
