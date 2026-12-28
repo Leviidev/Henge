@@ -11,17 +11,18 @@ enum HvHaltReason {
     HV_HALT_SAVE /* stopped to be saved (instant resume): it can run on, or be saved and resumed later */
 };
 
-/* One software TLB entry. host = guest VA + addend. The exec tag is the guest
-   VA of the 16 KB page. The read and write tags are that minus HV_TLB_ADJ, so
-   translated code checks "same page, and the access ends in it" for any access
-   of up to 16 bytes with one subtract and shift: VA - tag = offset + 15 must
-   be below 16 KB. (An access in a page's last 15 bytes takes the slow path.)
-   Invalid tags are HV_TLB_INVALID, which no address minus it brings near 0. */
+/* One software TLB entry. host = guest VA + addend. Placed with addend between
+   read_tag and write_tag so translated code loads (read_tag, addend) at +0 or
+   (addend, write_tag) at +8 in one LDP. The exec tag is the guest VA of the
+   16 KB page XORed with the rotated addend. The read and write tags are the
+   page VA minus HV_TLB_ADJ, so translated code checks "same page, and the
+   access ends in it" for any access of up to 16 bytes with one subtract and
+   shift: VA - tag = offset + 15 must be below 16 KB. */
 typedef struct HvTlbEntry {
-    uint64_t read_tag;
-    uint64_t write_tag;
-    uint64_t exec_tag;
-    int64_t addend;
+    uint64_t read_tag;  /* +0 */
+    int64_t addend;     /* +8 */
+    uint64_t write_tag; /* +16 */
+    uint64_t exec_tag;  /* +24 */
 } HvTlbEntry;
 
 /* exec_tag is the page's VA and its addend in one word: a block chained across pages checks
@@ -33,19 +34,31 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
 #define HV_TLB_PAGE_BITS 14
 #define HV_TLB_ADJ 15
 #define HV_TLB_INVALID 0x8080808080808080ull /* what memset(0x80) leaves */
+#ifndef HV_TLB_BITS
 #define HV_TLB_BITS 14 /* 16384 entries per EL: 256 MB of 16 KB pages (xnu's working set overflowed 64 MB) */
+#endif
 #define HV_TLB_SIZE (1u << HV_TLB_BITS)
+#define HV_TLB_ENTRIES (HV_TLB_SIZE * 4u)
+/* Host x28 points at &cpu->x[0] = (uint8_t *)cpu + HV_CPU_BASE so the software TLB sits right
+   below x28: entry `code` is at x28 - (code + 1) * 32, letting every TLB lookup load both tag
+   and addend in a single negative-offset LDP (-32..-96) while keeping all positive x28 offsets
+   unchanged and ret_tab right at x28 + 0x1000. */
+#define HV_CPU_BASE (HV_TLB_ENTRIES * 32u)
 #define HV_IJC_TABLES 16
 #define HV_RET_BITS 13 /* entries in a return table */
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
-#define HV_CPU_RET_TAB 0x201000 /* just past the TLB */
+#define HV_CPU_RET_TAB 0x1000 /* just past the fixed x28 fields, 4 KB aligned */
 
-/* Guest CPU state. While a translated block runs, host x28 points here and the
-   guest's x0..x17, x19..x27, x29 and x30 live in the same host registers.
-   Guest x18, x28 and SP stay in this struct: Darwin reserves host x18, and the
-   translator owns host x28 and the host SP. */
+/* Guest CPU state. While a translated block runs, host x28 points at &cpu->x[0]
+   ((uint8_t *)cpu + HV_CPU_BASE) and the guest's x0..x17, x19..x27, x29 and x30
+   live in the same host registers. Guest x18, x28 and SP stay in this struct:
+   Darwin reserves host x18, and the translator owns host x28 and the host SP. */
 typedef struct HvCpu {
-    /* Fixed layout: translated code and host/enter.S address these by offset. */
+    /* Software TLB sits directly before x[0] in reverse code order: entry `code` is at
+       tlb[HV_TLB_ENTRIES - 1 - code], i.e. x28 - (code + 1) * 32. */
+    HvTlbEntry tlb[HV_TLB_ENTRIES] __attribute__((aligned(4096)));
+
+    /* Fixed layout from x28 (&cpu->x[0]): translated code and host/enter.S address these by offset. */
     uint64_t x[31];          /* 0x000 */
     uint64_t sp;             /* 0x0f8: the guest SP for the current EL and SPSel */
     uint64_t pc;             /* 0x100 */
@@ -98,14 +111,10 @@ typedef struct HvCpu {
        Bits 63..48, as ijc_salt; a new value empties that half of the tables. */
     uint64_t ret_salt[2] __attribute__((aligned(128)));
     uint64_t helper_came_from; /* 0x510: where hv_helper_entry was called from, to tell if it goes back there */
-    /* 0x580: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
-       so toggling PAN (the kernel does it around every user copy) flushes nothing.
-       [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
-    HvTlbEntry tlb[HV_TLB_SIZE * 4] __attribute__((aligned(128))); /* four tables; where an entry is: hv_tlb_code */
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
-       return address's low bits (see put_call). At a multiple of 4 KB from the HvCpu, as the
+       return address's low bits (see put_call). At a multiple of 4 KB from x28, as the
        translated code adds it with one ADD. */
-    char ret_pad[HV_CPU_RET_TAB - 0x580 - (HV_TLB_SIZE * 4 * 32)];
+    char ret_pad[HV_CPU_RET_TAB - 0x518];
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
 
     /* The rest is only touched by C. */
@@ -214,7 +223,6 @@ typedef struct HvCpu {
 #define HV_CPU_SPSEL       0x3fc
 #define HV_CPU_SP_EL1      0x398
 #define HV_CPU_IJC_TAB     0x440
-#define HV_CPU_TLB         0x580
 #define HV_CPU_RET_SALT    0x500
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0
@@ -229,45 +237,50 @@ typedef struct HvCpu {
 #define HV_IJC_TABLE_BYTES ((1u << HV_IJC_BITS) * 16)
 #define HV_CPU_TLB_EL      32 /* between a slot's tables */
 
-_Static_assert(offsetof(HvCpu, sp) == HV_CPU_SP, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, pc) == HV_CPU_PC, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, nzcv) == HV_CPU_NZCV, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, exit_routine) == HV_CPU_EXIT, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, spill) == HV_CPU_SPILL(0), "HvCpu layout");
-_Static_assert(offsetof(HvCpu, exit_reason) == HV_CPU_REASON, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, v) == HV_CPU_V, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, fpcr) == HV_CPU_FPCR, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, fpsr) == HV_CPU_FPSR, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, helper_routine) == HV_CPU_HELPER, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, helper_ret) == HV_CPU_HELPER_RET, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, tlb) == HV_CPU_TLB, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, ret_salt) == HV_CPU_RET_SALT, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, tcr_el1) == HV_CPU_TCR_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, cntvoff) == HV_CPU_CNTVOFF, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, par_el1) == HV_CPU_PAR_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, ret_tab) == HV_CPU_RET_TAB, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, gaddend) == HV_CPU_GADDEND, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, xjump_thunk) == HV_CPU_XJUMP_THUNK, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, tpidr_el0) == HV_CPU_TPIDR_EL0, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, daif) == HV_CPU_DAIF, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, far_el1) == HV_CPU_FAR_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, exit_req) == HV_CPU_EXIT_REQ, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, last_stub) == HV_CPU_LAST_STUB, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, ijc_salt) == HV_CPU_IJC_SALT, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, excl_addr) == HV_CPU_EXCL_ADDR, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, el0_cnt) == HV_CPU_EL0_CNT, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, excl_size) == HV_CPU_EXCL_SIZE, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, excl_val) == HV_CPU_EXCL_VAL, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, host_sp) == HV_CPU_HOST_SP, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, lines_ptr) == HV_CPU_LINES_PTR, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, helper_thunk) == HV_CPU_HELPER_THUNK, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, chain_thunk) == HV_CPU_CHAIN_THUNK, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, ijc_thunk) == HV_CPU_IJC_THUNK, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, spsel) == HV_CPU_SPSEL, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, sp_el1) == HV_CPU_SP_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, ijc_tab) == HV_CPU_IJC_TAB, "HvCpu layout");
+#define HV_CPU_OFF(f) (offsetof(HvCpu, f) - HV_CPU_BASE)
+_Static_assert(offsetof(HvCpu, tlb) == 0, "TLB sits at start of HvCpu before x28");
+_Static_assert(offsetof(HvCpu, x) == HV_CPU_BASE, "x28 points at &cpu->x[0]");
+_Static_assert((HV_CPU_BASE & 4095u) == 0, "HV_CPU_BASE must be 4 KB aligned");
+_Static_assert(HV_CPU_OFF(sp) == HV_CPU_SP, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(pc) == HV_CPU_PC, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(nzcv) == HV_CPU_NZCV, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(exit_routine) == HV_CPU_EXIT, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(spill) == HV_CPU_SPILL(0), "HvCpu layout");
+_Static_assert(HV_CPU_OFF(exit_reason) == HV_CPU_REASON, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(v) == HV_CPU_V, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(fpcr) == HV_CPU_FPCR, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(fpsr) == HV_CPU_FPSR, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(helper_routine) == HV_CPU_HELPER, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(helper_ret) == HV_CPU_HELPER_RET, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(ret_salt) == HV_CPU_RET_SALT, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(tcr_el1) == HV_CPU_TCR_EL1, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(cntvoff) == HV_CPU_CNTVOFF, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(par_el1) == HV_CPU_PAR_EL1, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(ret_tab) == HV_CPU_RET_TAB, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(gaddend) == HV_CPU_GADDEND, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(xjump_thunk) == HV_CPU_XJUMP_THUNK, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(tpidr_el0) == HV_CPU_TPIDR_EL0, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(daif) == HV_CPU_DAIF, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(far_el1) == HV_CPU_FAR_EL1, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(exit_req) == HV_CPU_EXIT_REQ, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(last_stub) == HV_CPU_LAST_STUB, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(ijc_salt) == HV_CPU_IJC_SALT, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(excl_addr) == HV_CPU_EXCL_ADDR, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(el0_cnt) == HV_CPU_EL0_CNT, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(excl_size) == HV_CPU_EXCL_SIZE, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(excl_val) == HV_CPU_EXCL_VAL, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(host_sp) == HV_CPU_HOST_SP, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(lines_ptr) == HV_CPU_LINES_PTR, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(helper_thunk) == HV_CPU_HELPER_THUNK, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(chain_thunk) == HV_CPU_CHAIN_THUNK, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(ijc_thunk) == HV_CPU_IJC_THUNK, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(spsel) == HV_CPU_SPSEL, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(sp_el1) == HV_CPU_SP_EL1, "HvCpu layout");
+_Static_assert(HV_CPU_OFF(ijc_tab) == HV_CPU_IJC_TAB, "HvCpu layout");
 _Static_assert(HV_IJC_TABLES == 16, "ijc_tab has one pointer per table");
 _Static_assert(sizeof(HvTlbEntry) == 32, "TLB entries are indexed with lsl #5");
+_Static_assert(offsetof(HvTlbEntry, read_tag) == 0 && offsetof(HvTlbEntry, addend) == 8 &&
+               offsetof(HvTlbEntry, write_tag) == 16 && offsetof(HvTlbEntry, exec_tag) == 24, "HvTlbEntry layout for single-LDP");
 
 /* Why the last block returned to the dispatcher. */
 enum {
@@ -303,6 +316,11 @@ extern int hv_tlb_tmajor;
 static inline uint32_t hv_tlb_code(uint32_t slot, int table) {
     return hv_tlb_tmajor ? (uint32_t)table << HV_TLB_BITS | slot : slot << 2 | (uint32_t)table;
 }
-static inline HvTlbEntry *hv_tlb_ent(HvCpu *cpu, uint32_t slot, int table) { return &cpu->tlb[hv_tlb_code(slot, table)]; }
+static inline HvTlbEntry *hv_tlb_at(HvCpu *cpu, uint32_t code) {
+    return &cpu->tlb[HV_TLB_ENTRIES - 1u - code];
+}
+static inline HvTlbEntry *hv_tlb_ent(HvCpu *cpu, uint32_t slot, int table) {
+    return hv_tlb_at(cpu, hv_tlb_code(slot, table));
+}
 
 #endif

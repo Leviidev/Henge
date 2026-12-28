@@ -6,6 +6,11 @@
 // one to spare, so it pushes x0/x1 onto the guest stack, loads the HvCpu
 // pointer from a global, saves everything, and comes back to hv_native_return.
 
+#ifndef HV_TLB_BITS
+#define HV_TLB_BITS 14
+#endif
+#define CPU_BASE_PAGES ((1 << HV_TLB_BITS) * 4 * 32 / 4096)
+
     .text
     .p2align 2
     .globl _hv_native_run
@@ -23,6 +28,7 @@ _hv_native_run:
     stp d10, d11, [sp, #112]
     stp d12, d13, [sp, #128]
     stp d14, d15, [sp, #144]
+    add x0, x0, #CPU_BASE_PAGES, lsl #12
     adrp x9, _hv_native_cpu@PAGE
     add x9, x9, _hv_native_cpu@PAGEOFF
     str x0, [x9]

@@ -33,6 +33,10 @@
 #define CPU_IJC_TAB 0x440
 #define CPU_MISS_SITE 0x3e8
 #define IJC_BITS 18
+#ifndef HV_TLB_BITS
+#define HV_TLB_BITS 14
+#endif
+#define CPU_BASE_PAGES ((1 << HV_TLB_BITS) * 4 * 32 / 4096)
 
     .text
     .p2align 2
@@ -139,7 +143,7 @@ _hv_enter:
     stp d14, d15, [sp, #144]
     str x1, [sp, #160]
 
-    mov x28, x0
+    add x28, x0, #CPU_BASE_PAGES, lsl #12
     LOAD_FLAGS_FP
     LOAD_X1_X30
     ldr x15, [sp, #160]
@@ -189,7 +193,7 @@ _hv_helper_entry:
     ldr x2, [x28, #CPU_HOST_SP]
     mov sp, x2
     SAVE_FLAGS_FP
-    mov x0, x28
+    sub x0, x28, #CPU_BASE_PAGES, lsl #12
     bl _hv_helper
     cbnz w0, Lrestore_host
     ldr x15, [x28, #CPU_HELPER_RET]
@@ -241,7 +245,7 @@ _hv_helper_thunk:
     str x15, [x28, #CPU_SP]
     ldr x15, [x28, #CPU_HOST_SP]
     mov sp, x15
-    mov x0, x28
+    sub x0, x28, #CPU_BASE_PAGES, lsl #12
     mov x1, x7
     bl _hv_tlb_refill
     mov x7, x0
@@ -311,7 +315,7 @@ _hv_ijc_thunk:
     str x15, [x28, #CPU_SP]
     ldr x15, [x28, #CPU_HOST_SP]
     mov sp, x15
-    mov x0, x28
+    sub x0, x28, #CPU_BASE_PAGES, lsl #12
     mov x1, x7
     ldr w2, [x30]
     bl _hv_ijc_resolve
@@ -387,7 +391,7 @@ _hv_xjump_thunk:
     str x15, [x28, #CPU_SP]
     ldr x15, [x28, #CPU_HOST_SP]
     mov sp, x15
-    mov x0, x28
+    sub x0, x28, #CPU_BASE_PAGES, lsl #12
     ldr x1, [x7, #8]
     ldr w2, [x7]
     and w2, w2, #0x7fffffff
@@ -419,6 +423,7 @@ _hv_xjump_thunk:
 
 // hv_fp_enter(cpu): the guest's FPCR and FPSR into the host registers.
 _hv_fp_enter:
+    add x0, x0, #CPU_BASE_PAGES, lsl #12
     ldr x1, [x0, #CPU_FPCR]
     msr fpcr, x1
     ldr x1, [x0, #CPU_FPSR]
@@ -427,6 +432,7 @@ _hv_fp_enter:
 
 // hv_fp_leave(cpu): and back into the HvCpu.
 _hv_fp_leave:
+    add x0, x0, #CPU_BASE_PAGES, lsl #12
     mrs x1, fpcr
     str x1, [x0, #CPU_FPCR]
     mrs x1, fpsr
