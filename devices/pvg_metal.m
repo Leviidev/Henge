@@ -16,6 +16,7 @@
 #import <IOSurface/IOSurfaceRef.h>
 #include <string.h>
 #include <sys/utsname.h>
+#include <sys/sysctl.h>
 
 /* 1080p shrunk onto a phone would make a normal pointer a few dots across; an iPad's screen needs less. */
 static int cursor_scale(void) {
@@ -71,6 +72,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     BOOL mapping_in_buffer; /* the buffer over them frees them */
     BOOL plain_buffer; /* the object is that buffer */
     uint32_t generation; /* a new mapping since: what was made from it is out of date */
+    uint64_t refreshed_exec; /* HvReplay->exec_seq when guest pages were last verified */
     HvObject *follows; /* made from this one's buffer */
     uint32_t follows_generation;
     uint64_t length;
@@ -124,6 +126,77 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
 }
 @end
 
+/* Flat ref -> HvObject* table for one guest task. Refs < HV_TASK_TABLE_MAX index directly into
+   a C array of __strong pointers to eliminate NSNumber boxing and NSDictionary hashing on hot
+   draw calls; larger refs fall back to an overflow dictionary. */
+enum { HV_TASK_TABLE_MAX = 65536, HV_TASK_CACHE_SIZE = 4 };
+
+@interface HvTaskTable : NSObject {
+@public
+    HvObject *__strong *refs;
+    uint32_t cap;
+    NSMutableDictionary<NSNumber *, HvObject *> *overflow;
+}
+@end
+
+@implementation HvTaskTable
+- (void)dealloc {
+    if (refs) {
+        for (uint32_t i = 0; i < cap; i++) refs[i] = nil;
+        free(refs);
+        refs = NULL;
+        cap = 0;
+    }
+}
+@end
+
+static BOOL task_table_grow(HvTaskTable *tbl, uint32_t ref) {
+    uint32_t new_cap = tbl->cap ? tbl->cap : 256;
+    while (new_cap <= ref)
+        new_cap = new_cap < (HV_TASK_TABLE_MAX / 2) ? new_cap * 2 : HV_TASK_TABLE_MAX;
+    HvObject *__strong *next = (HvObject *__strong *)calloc(new_cap, sizeof(*next));
+    if (!next) return NO;
+    for (uint32_t i = 0; i < tbl->cap; i++) {
+        next[i] = tbl->refs[i];
+        tbl->refs[i] = nil;
+    }
+    free(tbl->refs);
+    tbl->refs = next;
+    tbl->cap = new_cap;
+    return YES;
+}
+
+static inline HvObject *task_table_get(HvTaskTable *tbl, uint32_t ref) {
+    if (!tbl) return nil;
+    if (ref < tbl->cap) return tbl->refs[ref];
+    if (ref < HV_TASK_TABLE_MAX) return nil;
+    return tbl->overflow ? tbl->overflow[@(ref)] : nil;
+}
+
+static inline void task_table_set(HvTaskTable *tbl, uint32_t ref, HvObject *obj) {
+    if (!tbl) return;
+    if (ref < HV_TASK_TABLE_MAX) {
+        if (ref >= tbl->cap) {
+            if (!obj) return;
+            if (!task_table_grow(tbl, ref)) return;
+        }
+        tbl->refs[ref] = obj;
+        return;
+    }
+    if (obj) {
+        if (!tbl->overflow) tbl->overflow = [NSMutableDictionary new];
+        tbl->overflow[@(ref)] = obj;
+    } else if (tbl->overflow) {
+        [tbl->overflow removeObjectForKey:@(ref)];
+    }
+}
+
+static inline void task_table_remove(HvTaskTable *tbl, uint32_t ref) {
+    if (!tbl) return;
+    if (ref < tbl->cap) tbl->refs[ref] = nil;
+    else if (ref >= HV_TASK_TABLE_MAX && tbl->overflow) [tbl->overflow removeObjectForKey:@(ref)];
+}
+
 @class HvContext;
 
 @interface HvReplay : NSObject {
@@ -132,7 +205,9 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     dispatch_queue_t worker;
-    NSMutableDictionary<NSNumber *, NSMutableDictionary<NSNumber *, HvObject *> *> *tasks;
+    NSMutableDictionary<NSNumber *, HvTaskTable *> *tasks;
+    uint32_t task_cache_id[HV_TASK_CACHE_SIZE];
+    HvTaskTable *task_cache_tbl[HV_TASK_CACHE_SIZE];
     NSMutableDictionary<NSNumber *, id<MTLTexture>> *mapped_textures;
     NSMutableDictionary<NSNumber *, HvObject *> *surfaces;
     /* Multi-plane surfaces' host IOSurfaces by the guest memory they stand for: each process maps a surface
@@ -143,6 +218,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     NSMutableDictionary<NSString *, NSMutableData *> *planar_hashes; /* and what its planes held when last copied */
     NSMutableSet<NSString *> *complaints;
     uint64_t execs, draws, failed, heap_bytes, synced, remaps;
+    uint64_t exec_seq, exec_seq_counter; /* exec_seq is nonzero only while inside exec: */
     /* Work the GPU has not finished. Stamps are given back in the order they came: the
        GPU's completion handlers run in the order of commit. */
     _Atomic int inflight;
@@ -175,6 +251,18 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     __weak CAMetalLayer *prepared_layer; /* presenter only: each target needs its own setup */
     id<MTLRenderPipelineState> screen_pipe, linear_pipe, cursor_pipe;
     id<MTLFunction> stand_in; /* computeStandIn */
+    /* Compiled pipelines kept across sessions (pipelineState:descriptor:). iOS clears its own shader cache between
+       launches, so without this every boot compiles each of macOS's pipelines again, about half a second apiece. */
+    id<MTLBinaryArchive> archive; /* being filled */
+    NSArray<id<MTLBinaryArchive>> *archives; /* saved: earlier boots' files, and this session's saves */
+    NSURL *archive_dir;
+    NSString *archive_prefix;
+    int archive_next; /* the next file's number */
+    unsigned long long archive_bytes;
+    BOOL archive_dirty, archive_full;
+    uint32_t archive_save_seq; /* the save scheduled last: earlier ones see a newer one and leave it to that */
+    uint64_t pipes_hit, pipes_compiled, pipes_unsaved, pipes_unsaveable;
+    double compile_ms, hit_ms;
     id<MTLTexture> cursor_tex;
     id<MTLSamplerState> screen_sampler, cursor_sampler;
     uint64_t on_screen; /* the mapping showing */
@@ -202,6 +290,60 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
 - (void)present:(uint64_t)mapping;
 - (void)screenChanged;
 @end
+
+static inline HvTaskTable *replay_task_table(HvReplay *r, uint32_t task, BOOL create) {
+    if (r->task_cache_tbl[0] && r->task_cache_id[0] == task) return r->task_cache_tbl[0];
+    for (int i = 1; i < HV_TASK_CACHE_SIZE; i++) {
+        if (r->task_cache_tbl[i] && r->task_cache_id[i] == task) {
+            HvTaskTable *hit = r->task_cache_tbl[i];
+            for (int j = i; j > 0; j--) {
+                r->task_cache_id[j] = r->task_cache_id[j - 1];
+                r->task_cache_tbl[j] = r->task_cache_tbl[j - 1];
+            }
+            r->task_cache_id[0] = task;
+            r->task_cache_tbl[0] = hit;
+            return hit;
+        }
+    }
+    if (!r->tasks) return nil;
+    NSNumber *key = @(task);
+    HvTaskTable *tbl = r->tasks[key];
+    if (!tbl) {
+        if (!create) return nil;
+        tbl = [HvTaskTable new];
+        r->tasks[key] = tbl;
+    }
+    for (int j = HV_TASK_CACHE_SIZE - 1; j > 0; j--) {
+        r->task_cache_id[j] = r->task_cache_id[j - 1];
+        r->task_cache_tbl[j] = r->task_cache_tbl[j - 1];
+    }
+    r->task_cache_id[0] = task;
+    r->task_cache_tbl[0] = tbl;
+    return tbl;
+}
+
+static inline void replay_task_delete(HvReplay *r, uint32_t task) {
+    for (int i = 0; i < HV_TASK_CACHE_SIZE; i++) {
+        if (r->task_cache_tbl[i] && r->task_cache_id[i] == task) {
+            for (int j = i; j < HV_TASK_CACHE_SIZE - 1; j++) {
+                r->task_cache_id[j] = r->task_cache_id[j + 1];
+                r->task_cache_tbl[j] = r->task_cache_tbl[j + 1];
+            }
+            r->task_cache_id[HV_TASK_CACHE_SIZE - 1] = 0;
+            r->task_cache_tbl[HV_TASK_CACHE_SIZE - 1] = nil;
+            break;
+        }
+    }
+    [r->tasks removeObjectForKey:@(task)];
+}
+
+static inline void replay_tasks_clear(HvReplay *r) {
+    for (int i = 0; i < HV_TASK_CACHE_SIZE; i++) {
+        r->task_cache_id[i] = 0;
+        r->task_cache_tbl[i] = nil;
+    }
+    r->tasks = nil;
+}
 
 /* What Metal asks while it reads a serialized pipeline. */
 @interface HvContext : NSObject {
@@ -304,6 +446,7 @@ static BOOL map_pages(HvReplay *r, uint32_t task, HvObject *o) {
     free(o->pages);
     o->pages = pages;
     o->mapped = (uint8_t *)base;
+    o->refreshed_exec = 0;
     return YES;
 }
 
@@ -320,13 +463,17 @@ static id<MTLBuffer> buffer_over_mapping(HvReplay *r, HvObject *o) {
 /* The guest's table for this range against what is mapped: a change means a new mapping. */
 static void refresh_pages(HvReplay *r, uint32_t task, HvObject *o) {
     if (!o->mapped) return;
+    if (r->exec_seq && o->refreshed_exec == r->exec_seq) return;
     uint64_t n = (o->length + 0x3fff) >> 14;
     uint32_t stack[256];
     uint32_t *now = n <= 256 ? stack : malloc(n * 4);
     hv_pvg_lite_task_pages(r->lite, task, o->vpage, n, now);
     BOOL same = memcmp(now, o->pages, n * 4) == 0;
     if (now != stack) free(now);
-    if (same) return;
+    if (same) {
+        o->refreshed_exec = r->exec_seq;
+        return;
+    }
     uint8_t *old = o->mapped;
     BOOL old_in_buffer = o->mapping_in_buffer;
     if (!map_pages(r, task, o)) return;
@@ -412,10 +559,18 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
 - (void)resetFailureState { failure = nil; }
 - (BOOL)hadLookupFailure { return failure != nil; }
 - (NSString *)firstFailureReason { return failure; }
+/* As Apple's host does: ref 0 is no function (not a failure), and only an object-list entry of type 6 is one. Any other
+   object handed to Metal as a function is read as one by the GPU driver. A compute pipeline still gets the stand-in, as
+   Metal's deserializer aborts on a nil compute function. */
 - (id)functionWithFunctionRef:(unsigned long long)ref {
+    if (!ref) {
+        if (standIn && !failure) failure = @"function ref 0 in a compute pipeline";
+        return standIn;
+    }
     HvObject *o = [replay object:(uint32_t)ref task:task];
-    if (!o || !o->object) {
-        if (!failure) failure = [NSString stringWithFormat:@"function %llu", ref];
+    if (!o || !o->object || (o->entry[0] & 0xff) != OBJ_FUNCTION) {
+        if (!failure) failure = o && o->object ? [NSString stringWithFormat:@"function %llu is an object of type %u", ref, o->entry[0] & 0xff]
+                                               : [NSString stringWithFormat:@"function %llu", ref];
         return standIn;
     }
     return o->object;
@@ -451,6 +606,10 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
     }
     struct __attribute__((packed)) { uint64_t off; uint32_t len; uint32_t tag, size; } h;
     if (hv_pvg_lite_task_read(lite, task, at, &h, sizeof h)) return nil;
+    if (h.tag != 0xf) { /* Apple's host takes only this record as a function */
+        [self complain:[NSString stringWithFormat:@"function record tag %u, not 15", h.tag]];
+        return nil;
+    }
     NSMutableData *lib = [NSMutableData dataWithLength:h.len];
     if (hv_pvg_lite_task_read(lite, task, h.off, lib.mutableBytes, h.len)) return nil;
     /* iOS 17 refuses macOS's libraries as they are (a macOS 15 build, AIR 2.7): relabelled as iOS 17 ones
@@ -508,7 +667,211 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
             [lib writeToFile:[dir stringByAppendingPathComponent:name] atomically:NO];
         }
     }
+    if (library.functionNames.count != 1) { /* Apple's host: "Unexpected function count in library" */
+        [self complain:[NSString stringWithFormat:@"library with %lu functions", (unsigned long)library.functionNames.count]];
+        return nil;
+    }
     return [library newFunctionWithName:library.functionNames.firstObject];
+}
+
+/* A pipeline's descriptor from the guest's serialized form, as Apple's host makes it: a failed function lookup or a
+   missing vertex, tile or compute function and there is no pipeline. */
+- (id)pipelineDescriptor:(uint32_t)tag data:(NSData *)all task:(uint32_t)task {
+    const uint32_t *w = all.bytes;
+    id<HvMetalSPI> spi = (id)device;
+    HvContext *ctx = [HvContext new];
+    ctx->replay = self, ctx->task = task;
+    if (tag == 0xb) ctx->standIn = [self computeStandIn];
+    dispatch_data_t data = dispatch_data_create((const uint8_t *)all.bytes + 16, w[3], NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    id descriptor = tag == 0xe ? [spi newRenderPipelineDescriptorWithSerializedData:data deserializationContext:ctx]
+                  : tag == 0x33 ? [spi newTileRenderPipelineDescriptorWithSerializedData:data deserializationContext:ctx]
+                                : [spi newComputePipelineDescriptorWithSerializedData:data deserializationContext:ctx];
+    if (!descriptor || ctx->failure) {
+        [self complain:[NSString stringWithFormat:@"%@ descriptor %u: %@", tag == 0xb ? @"compute" : @"pipeline", tag, ctx->failure]];
+        return nil;
+    }
+    id function = tag == 0xe ? [(MTLRenderPipelineDescriptor *)descriptor vertexFunction]
+                : tag == 0x33 ? [(MTLTileRenderPipelineDescriptor *)descriptor tileFunction]
+                              : [(MTLComputePipelineDescriptor *)descriptor computeFunction];
+    if (!function) {
+        [self complain:[NSString stringWithFormat:@"pipeline %u without its %s function", tag, tag == 0xe ? "vertex" : tag == 0x33 ? "tile" : "compute"]];
+        return nil;
+    }
+    return descriptor;
+}
+
+/* Saved pipelines. iOS empties its own Metal shader cache between launches, so every boot compiled each of macOS's
+   pipelines again (420 to 550 ms apiece on the Duo). They are kept in binary archives instead, in Application Support
+   (iOS purges Caches), named for the OS build and GPU: a compiled pipeline is only good for the compiler and GPU that
+   made it, and archives from another build are removed rather than loaded.
+   Each save writes a new file holding only the pipelines added since the last save, and every file is loaded at start:
+   on the Duo, serializing an archive that was loaded from a file wrote only what had been added to it, so one file
+   rewritten in place kept losing the earlier boots' pipelines. Past 32 files or the size cap nothing more is added.
+   HV_PVG_ARCHIVE=0: none (for A/B); HV_PVG_ARCHIVE=reset: start again. HV_PVG_ARCHIVE_MB: the cap (default 768). */
+static unsigned long long archive_cap(void) {
+    const char *mb = getenv("HV_PVG_ARCHIVE_MB");
+    return (mb && atoi(mb) > 0 ? (unsigned long long)atoi(mb) : 768ull) << 20;
+}
+
+- (id<MTLBinaryArchive>)emptyArchive {
+    NSError *err = nil;
+    id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
+    if (!a) fprintf(stderr, "hengevm: pvg-metal: saved pipelines unavailable: %s\n", err.localizedDescription.UTF8String ?: "?");
+    return a;
+}
+
+- (void)openArchive {
+    const char *opt = getenv("HV_PVG_ARCHIVE");
+    if (opt && !strcmp(opt, "0")) {
+        fprintf(stderr, "hengevm: pvg-metal: saved pipelines off (HV_PVG_ARCHIVE=0)\n");
+        return;
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *dir = [[fm URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject
+        URLByAppendingPathComponent:@"Henge/Pipelines" isDirectory:YES];
+    NSError *err = nil;
+    if (!dir || ![fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:&err]) {
+        fprintf(stderr, "hengevm: pvg-metal: saved pipelines: no folder: %s\n", err.localizedDescription.UTF8String ?: "?");
+        return;
+    }
+    [dir setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil]; /* rebuilt by any boot: not worth a backup */
+    char build[64] = "unknown";
+    size_t len = sizeof build;
+    sysctlbyname("kern.osversion", build, &len, NULL, 0);
+    NSString *gpu = [[device.name componentsSeparatedByCharactersInSet:NSCharacterSet.alphanumericCharacterSet.invertedSet]
+        componentsJoinedByString:@"-"];
+    archive_dir = dir;
+    archive_prefix = [NSString stringWithFormat:@"pipelines-%s-%@-", build, gpu];
+    NSMutableArray<id<MTLBinaryArchive>> *loaded = [NSMutableArray new];
+    unsigned long long bytes = 0;
+    unsigned unreadable = 0;
+    NSArray<NSURL *> *files = [[fm contentsOfDirectoryAtURL:dir includingPropertiesForKeys:nil options:0 error:nil]
+        sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) { return [a.lastPathComponent compare:b.lastPathComponent options:NSNumericSearch]; }];
+    for (NSURL *u in files) {
+        NSString *name = u.lastPathComponent;
+        int n = 0;
+        BOOL ours = [name hasPrefix:archive_prefix] && [name hasSuffix:@".bin"] &&
+                    sscanf(name.UTF8String + archive_prefix.length, "%d.bin", &n) == 1 && !(opt && !strcmp(opt, "reset"));
+        if (!ours) { /* another build, an unfinished save, or a reset */
+            [fm removeItemAtURL:u error:nil];
+            continue;
+        }
+        MTLBinaryArchiveDescriptor *d = [MTLBinaryArchiveDescriptor new];
+        d.url = u;
+        err = nil;
+        id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:d error:&err];
+        if (!a) {
+            fprintf(stderr, "hengevm: pvg-metal: saved pipelines: %s unreadable, removed: %s\n", name.UTF8String, err.localizedDescription.UTF8String ?: "?");
+            [fm removeItemAtURL:u error:nil];
+            unreadable++;
+            continue;
+        }
+        [loaded addObject:a];
+        bytes += [[fm attributesOfItemAtPath:u.path error:nil] fileSize];
+        if (n >= archive_next) archive_next = n + 1;
+    }
+    archive = [self emptyArchive];
+    if (!archive) return;
+    archives = loaded;
+    archive_bytes = bytes;
+    archive_full = loaded.count >= 32 || bytes > archive_cap();
+    fprintf(stderr, "hengevm: pvg-metal: saved pipelines: %lu files, %.1f MB%s%s\n", (unsigned long)loaded.count, bytes / 1048576.0,
+            unreadable ? " (some unreadable, removed)" : "", archive_full ? " (full: nothing more is added)" : "");
+}
+
+- (id)newState:(uint32_t)tag descriptor:(id)descriptor options:(MTLPipelineOption)options error:(NSError **)err {
+    if (tag == 0xe) return [device newRenderPipelineStateWithDescriptor:descriptor options:options reflection:nil error:err];
+    if (tag == 0x33) return [device newRenderPipelineStateWithTileDescriptor:descriptor options:options reflection:nil error:err];
+    return [device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:err];
+}
+
+/* A render (0xe), tile (0x33) or compute (0xb) pipeline. Looked up in the saved archives first; on a miss it is
+   compiled into the archive being filled and then made from it, so the next boot finds it. A render pipeline with no
+   fragment function (depth only, or rasterization off) is made but not saved: Metal refuses to add one ("expecting
+   'fragment' stage"). */
+- (id)pipelineState:(uint32_t)tag descriptor:(id)descriptor error:(NSError **)err {
+    double t0 = now_seconds();
+    if (archive) {
+        [descriptor setBinaryArchives:[archives arrayByAddingObject:archive]];
+        id state = [self newState:tag descriptor:descriptor options:MTLPipelineOptionFailOnBinaryArchiveMiss error:nil];
+        if (state) {
+            pipes_hit++;
+            hit_ms += (now_seconds() - t0) * 1e3;
+            return state;
+        }
+        if (tag == 0xe && ![(MTLRenderPipelineDescriptor *)descriptor fragmentFunction]) {
+            pipes_unsaveable++;
+        } else if (!archive_full) {
+            NSError *e = nil;
+            BOOL added = tag == 0xe    ? [archive addRenderPipelineFunctionsWithDescriptor:descriptor error:&e]
+                         : tag == 0x33 ? [archive addTileRenderPipelineFunctionsWithDescriptor:descriptor error:&e]
+                                       : [archive addComputePipelineFunctionsWithDescriptor:descriptor error:&e];
+            if (added) {
+                archive_dirty = YES;
+                pipes_unsaved++;
+                [self scheduleArchiveSave];
+            } else {
+                pipes_unsaveable++;
+                [self complain:[NSString stringWithFormat:@"saved pipelines: pipeline %u not added: %@", tag, e.localizedDescription]];
+            }
+        }
+    }
+    id state = [self newState:tag descriptor:descriptor options:MTLPipelineOptionNone error:err];
+    if (state) {
+        pipes_compiled++;
+        compile_ms += (now_seconds() - t0) * 1e3;
+        if (pipes_compiled == 1 || pipes_compiled % 100 == 0)
+            fprintf(stderr, "hengevm: pvg-metal: pipelines: %llu compiled (%.0f ms each), %llu from the saved archives (%.1f ms each), %llu not saveable\n",
+                    pipes_compiled, compile_ms / pipes_compiled, pipes_hit, pipes_hit ? hit_ms / pipes_hit : 0.0, pipes_unsaveable);
+    }
+    return state;
+}
+
+/* Written once compiling has been quiet for a few seconds (a boot or an app launch compiles in bursts), or after 400
+   new ones in a long burst, and when the Mac stops or is suspended. On the worker queue, as the archive is added to
+   there. */
+- (void)scheduleArchiveSave {
+    if (pipes_unsaved >= 400) {
+        [self saveArchive];
+        return;
+    }
+    uint32_t seq = ++archive_save_seq;
+    HvReplay *__weak weak = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * (int64_t)NSEC_PER_SEC), worker, ^{
+        HvReplay *r = weak;
+        if (r && r->archive_save_seq == seq && !atomic_load(&r->stopping)) [r saveArchive];
+    });
+}
+
+/* The archive being filled goes to a new file of its own, then joins the saved ones and an empty one takes its place. */
+- (void)saveArchive {
+    if (!archive || !archive_dirty) return;
+    double t0 = now_seconds();
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *to = [archive_dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@%d.bin", archive_prefix, archive_next]];
+    NSURL *tmp = [to URLByAppendingPathExtension:@"new"];
+    [fm removeItemAtURL:tmp error:nil];
+    NSError *err = nil;
+    if (![archive serializeToURL:tmp error:&err] || rename(tmp.fileSystemRepresentation, to.fileSystemRepresentation) != 0) {
+        [self complain:[NSString stringWithFormat:@"saved pipelines: not written: %@", err ? err.localizedDescription : @(strerror(errno))]];
+        [fm removeItemAtURL:tmp error:nil];
+        return;
+    }
+    id<MTLBinaryArchive> next = [self emptyArchive];
+    if (!next) return; /* keeps filling the same one, and a later save writes it again in full under a new number */
+    unsigned long long bytes = [[fm attributesOfItemAtPath:to.path error:nil] fileSize];
+    archive_next++;
+    archive_bytes += bytes;
+    archives = [archives arrayByAddingObject:archive];
+    archive = next;
+    archive_dirty = NO;
+    if (archives.count >= 32 || archive_bytes > archive_cap()) archive_full = YES;
+    fprintf(stderr, "hengevm: pvg-metal: saved pipelines: %llu added in file %d (%.1f MB, %.1f MB in %lu files) in %.0f ms%s; this session %llu from the "
+                    "archives (%.1f ms each), %llu compiled (%.0f ms each), %llu not saveable\n",
+            pipes_unsaved, archive_next - 1, bytes / 1048576.0, archive_bytes / 1048576.0, (unsigned long)archives.count,
+            (now_seconds() - t0) * 1e3, archive_full ? " (now full)" : "", pipes_hit, pipes_hit ? hit_ms / pipes_hit : 0.0,
+            pipes_compiled, pipes_compiled ? compile_ms / pipes_compiled : 0.0, pipes_unsaveable);
+    pipes_unsaved = 0;
 }
 
 - (id)makeSerialized:(uint64_t)at length:(uint32_t)size task:(uint32_t)task {
@@ -516,20 +879,15 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
     if (hv_pvg_lite_task_read(lite, task, at, all.mutableBytes, size)) return nil;
     const uint32_t *w = all.bytes;
     uint32_t tag = w[0];
+    if ((tag == 0xe || tag == 0x33 || tag == 0xb) && (size < 16 || w[3] > size - 16)) { /* Apple's host checks this too */
+        [self complain:[NSString stringWithFormat:@"pipeline %u: %u bytes of data in a %u-byte record", tag, size >= 16 ? w[3] : 0, size]];
+        return nil;
+    }
     if (tag == 0xe || tag == 0x33) { /* render or tile pipeline: {tag, size, ref, length, data} */
-        id<HvMetalSPI> spi = (id)device;
-        HvContext *ctx = [HvContext new];
-        ctx->replay = self, ctx->task = task;
-        dispatch_data_t data = dispatch_data_create((const uint8_t *)all.bytes + 16, w[3], NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        id descriptor = tag == 0xe ? [spi newRenderPipelineDescriptorWithSerializedData:data deserializationContext:ctx]
-                                   : [spi newTileRenderPipelineDescriptorWithSerializedData:data deserializationContext:ctx];
-        if (!descriptor || ctx->failure) {
-            [self complain:[NSString stringWithFormat:@"pipeline descriptor %u: %@", tag, ctx->failure]];
-            return nil;
-        }
+        id descriptor = [self pipelineDescriptor:tag data:all task:task];
+        if (!descriptor) return nil;
         NSError *err = nil;
-        id state = tag == 0xe ? [device newRenderPipelineStateWithDescriptor:descriptor error:&err]
-                              : [device newRenderPipelineStateWithTileDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:&err];
+        id state = [self pipelineState:tag descriptor:descriptor error:&err];
         if (!state) [self complain:[NSString stringWithFormat:@"pipeline %u: %@", tag, err.localizedDescription]];
         if (tag == 0xe && getenv("HV_SHADER_DUMP") && atoi(getenv("HV_SHADER_DUMP"))) { /* m4 fork: blend state as this iOS read it */
             MTLRenderPipelineDescriptor *rp = descriptor;
@@ -550,18 +908,10 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
         return state;
     }
     if (tag == 0xb) { /* compute pipeline: {tag, size, ref, length, data} */
-        id<HvMetalSPI> spi = (id)device;
-        HvContext *ctx = [HvContext new];
-        ctx->replay = self, ctx->task = task;
-        dispatch_data_t data = dispatch_data_create((const uint8_t *)all.bytes + 16, w[3], NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        ctx->standIn = [self computeStandIn];
-        id descriptor = [spi newComputePipelineDescriptorWithSerializedData:data deserializationContext:ctx];
-        if (!descriptor || ctx->failure) {
-            [self complain:[NSString stringWithFormat:@"compute descriptor: %@", ctx->failure]];
-            return nil;
-        }
+        id descriptor = [self pipelineDescriptor:tag data:all task:task];
+        if (!descriptor) return nil;
         NSError *err = nil;
-        id state = [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:&err];
+        id state = [self pipelineState:tag descriptor:descriptor error:&err];
         if (!state) [self complain:[NSString stringWithFormat:@"compute pipeline: %@", err.localizedDescription]];
         else objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"compute %@", [[descriptor computeFunction] name]], OBJC_ASSOCIATION_RETAIN);
         return state;
@@ -1100,9 +1450,8 @@ static void sync_iosurface(HvObject *s) {
     uint64_t list = hv_pvg_lite_task_objects(lite, task);
     uint32_t e[3];
     if (!list || hv_pvg_lite_task_read(lite, task, list + (uint64_t)ref * 12, e, 12)) return nil;
-    NSMutableDictionary *objs = tasks[@(task)];
-    if (!objs) tasks[@(task)] = objs = [NSMutableDictionary new];
-    HvObject *o = objs[@(ref)];
+    HvTaskTable *objs = replay_task_table(self, task, YES);
+    HvObject *o = task_table_get(objs, ref);
     if (o && !memcmp(o->entry, e, 12)) {
         /* macOS 14's driver names a surface before it writes the surface's description: try again a while.
            And it reuses surface ids: a texture over a surface that has since been replaced is made again. */
@@ -1115,7 +1464,7 @@ static void sync_iosurface(HvObject *s) {
             HvObject *again = [HvObject new];
             memcpy(again->entry, e, 12);
             again->retries = tries;
-            objs[@(ref)] = again;
+            task_table_set(objs, ref, again);
             uint64_t at = (uint64_t)e[2] << 32 | e[1];
             [self makeMappedTexture:again at:at task:task];
             static int told;
@@ -1128,7 +1477,7 @@ static void sync_iosurface(HvObject *s) {
     }
     o = [HvObject new];
     memcpy(o->entry, e, 12);
-    objs[@(ref)] = o;
+    task_table_set(objs, ref, o);
     uint32_t type = e[0] & 0xff, size = e[0] >> 8;
     uint64_t at = (uint64_t)e[2] << 32 | e[1];
     switch (type) {
@@ -1219,11 +1568,12 @@ static BOOL has_guest_pages(HvObject *o) {
     if (n < 8) return;
     uint32_t task = a[0], count = a[1];
     if (n < 8 + count * 4ull) return;
-    NSMutableDictionary *objs = tasks[@(task)];
+    HvTaskTable *objs = replay_task_table(self, task, NO);
+    if (!objs) return;
     id<MTLCommandBuffer> cb = nil;
     id<MTLBlitCommandEncoder> blit = nil;
     for (uint32_t i = 0; i < count; i++) {
-        HvObject *o = objs[@(a[2 + i])];
+        HvObject *o = task_table_get(objs, a[2 + i]);
         if (!o || !o->guest_backed || !o->host_valid) continue;
         if (!cb) cb = [queue commandBuffer];
         [self page:o toGuest:YES task:task blit:&blit commandBuffer:cb];
@@ -1239,11 +1589,13 @@ static BOOL has_guest_pages(HvObject *o) {
 /* {task, count, {ref, host invalid, host valid, guest invalid, guest valid}}. */
 - (void)invalidate:(const uint32_t *)a length:(uint32_t)n {
     if (n < 8 || n < 8 + a[1] * 8ull) return;
-    NSMutableDictionary *objs = tasks[@(a[0])];
+    HvTaskTable *objs = replay_task_table(self, a[0], NO);
+    if (!objs) return;
     const uint8_t *e = (const uint8_t *)(a + 2);
     for (uint32_t i = 0; i < a[1]; i++, e += 8) {
-        HvObject *o = objs[@(*(const uint32_t *)e)];
+        HvObject *o = task_table_get(objs, *(const uint32_t *)e);
         if (!o) continue;
+        o->refreshed_exec = 0;
         if (e[6]) o->guest_stale = YES;
         if (e[7]) o->guest_stale = NO;
         if (e[4]) o->host_valid = NO;
@@ -2083,6 +2435,7 @@ typedef struct {
     }
     const uint32_t *res = a + 3;
     const uint8_t *bufs = (const uint8_t *)(res + nres * 2);
+    exec_seq = ++exec_seq_counter;
     tracing = hv_pvg_trace_on() != 0;
     if (tracing) fprintf(stderr, "trace: exec task %u, %u resources, %u buffers\n", task, nres, nbuf);
     double t_begin = now_seconds();
@@ -2204,6 +2557,7 @@ typedef struct {
         fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %.0f s; encoding %.2f s, waiting for the GPU %.2f s\n", (unsigned long long)execs, (unsigned long long)draws, (unsigned long long)failed, (unsigned long long)synced, (unsigned long long)remaps, now_seconds() - t0, encode_time, gpu_wait_time);
         encode_time = gpu_wait_time = 0;
     }
+    exec_seq = 0;
     return YES;
 }
 
@@ -2683,6 +3037,7 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         r->complaints = [NSMutableSet new];
         r->shot = getenv("HV_PVG_SHOT");
         cp_start(r);
+        [r openArchive];
 #if !TARGET_OS_IPHONE
         if (getenv("HV_PVG_GPU_TEST")) r->layer = [CAMetalLayer layer];
 #endif
@@ -2724,8 +3079,9 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
         dispatch_group_wait(r->completions, DISPATCH_TIME_FOREVER);
         /* GPU completions may have enqueued a final readback on the worker. */
         dispatch_sync(r->worker, ^{
+            [r saveArchive];
             r->lite = NULL;
-            r->tasks = nil;
+            replay_tasks_clear(r);
             r->surfaces = nil;
             r->mapped_textures = nil;
             r->planar = nil;
@@ -2771,7 +3127,7 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                     } else [r complain:[NSString stringWithFormat:@"command 0x37 of %u bytes: %u resources, %u buffers do not fit", n, nres, nbuf]];
                 } else if ((op == 0x25 || op == 0x28) && n >= 8) { /* {task, ref} or {task, tag, size, ref} */
                     uint32_t ref = op == 0x25 ? args[1] : (n >= 16 ? args[3] : 0);
-                    [r->tasks[@(args[0])] removeObjectForKey:@(ref)];
+                    task_table_remove(replay_task_table(r, args[0], NO), ref);
                 } else if (op == 0x35 || op == 0x3e) {
                     [r synchronize:args length:n];
                 } else if (op == 0x34) {
@@ -2780,7 +3136,11 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                     /* "May be thrown away": Apple's host only marks it purgeable, and the bytes stay
                        until the system needs the memory. Here they just stay. */
                 } else if (op == 0x20 && n >= 4) {
-                    [r->tasks removeObjectForKey:@(args[0] >> 1)];
+                    /* Delete task: the id as every other command names it. Only define task (0x38) sends it shifted left with a
+                       flag in bit 0 (Apple's host: -[PGFIFO CmdDeleteTask] passes p[0] to deleteTaskID: as it is). Shifted here,
+                       an ended process kept its objects and the next one given its id got its functions wherever an object-list
+                       entry read the same: a vertex function in a fragment slot, and the GPU driver died (issue 102). */
+                    replay_task_delete(r, args[0]);
                 } else {
                     hv_pvg_lite_command(lite, cmd, len);
                     if (op == 8 && n >= 16) {
@@ -2799,6 +3159,7 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                     }
                 }
             } @catch (NSException *x) {
+                r->exec_seq = 0;
                 [r complain:[NSString stringWithFormat:@"exception: %@", x.reason]];
             }
             if (!gpu_completes) [r finishChannel:ch stamp:cmd[2]];
@@ -2930,19 +3291,32 @@ void hv_pvg_metal_quiesce(HvPvgMetal *m) {
         dispatch_sync(r->worker, ^{});
         dispatch_group_wait(r->completions, DISPATCH_TIME_FOREVER);
         dispatch_sync(r->worker, ^{
+            [r saveArchive]; /* a suspended app may not come back */
             id<MTLCommandBuffer> cb = nil;
             id<MTLBlitCommandEncoder> blit = nil;
             unsigned copied = 0;
             for (NSNumber *task in r->tasks) {
-                NSMutableDictionary<NSNumber *, HvObject *> *objs = r->tasks[task];
-                for (NSNumber *ref in objs) {
-                    HvObject *o = objs[ref];
-                    if (!o->guest_backed || !o->host_valid || !o->guest_stale) continue;
+                HvTaskTable *objs = r->tasks[task];
+                uint32_t tid = task.unsignedIntValue;
+                for (uint32_t ref = 0; ref < objs->cap; ref++) {
+                    HvObject *o = objs->refs[ref];
+                    if (!o || !o->guest_backed || !o->host_valid || !o->guest_stale) continue;
                     if (o->parent && o->parent->heap_whole) continue;
                     if (!cb) cb = [r->queue commandBuffer];
-                    [r page:o toGuest:YES task:task.unsignedIntValue blit:&blit commandBuffer:cb];
+                    [r page:o toGuest:YES task:tid blit:&blit commandBuffer:cb];
                     o->guest_stale = NO;
                     copied++;
+                }
+                if (objs->overflow) {
+                    for (NSNumber *ref in objs->overflow) {
+                        HvObject *o = objs->overflow[ref];
+                        if (!o->guest_backed || !o->host_valid || !o->guest_stale) continue;
+                        if (o->parent && o->parent->heap_whole) continue;
+                        if (!cb) cb = [r->queue commandBuffer];
+                        [r page:o toGuest:YES task:tid blit:&blit commandBuffer:cb];
+                        o->guest_stale = NO;
+                        copied++;
+                    }
                 }
             }
             [blit endEncoding];
