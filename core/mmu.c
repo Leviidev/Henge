@@ -1247,13 +1247,24 @@ static int shared_chunks(HvCpu *cpu, uint64_t old, uint64_t now, uint64_t keep[S
     memset(keep, 0, SHARED_CHUNKS / 8);
     uint64_t ao = 0, an = 0, to = user_l2_table(cpu, old, &ao), tn = user_l2_table(cpu, now, &an);
     if (!to || !tn || ao != an || to == tn) return 0; /* the same table: the same process, nothing to compare */
-    int any = 0;
-    for (uint32_t c = 0; c < SHARED_CHUNKS; c++) {
-        uint64_t off = ((SHARED_LO >> 25) + c) * 8, a, b;
-        if (read_desc(cpu->m, to + off, &a) != 0 || read_desc(cpu->m, tn + off, &b) != 0) return 0;
-        if (a == b && (a & 1)) keep[c / 64] |= 1ull << (c % 64), any = 1;
+    uint64_t base_off = (SHARED_LO >> 25) * 8ull, span = (uint64_t)SHARED_CHUNKS * 8ull;
+    HvRam *ro = ram_of(cpu->m, to + base_off), *rn = ram_of(cpu->m, tn + base_off);
+    if (!ro || !rn || (to + base_off - ro->pa) + span > ro->size || (tn + base_off - rn->pa) + span > rn->size) return 0;
+    const uint64_t *po = (const uint64_t *)(const void *)(ro->host + (to + base_off - ro->pa));
+    const uint64_t *pn = (const uint64_t *)(const void *)(rn->host + (tn + base_off - rn->pa));
+    uint64_t any = 0;
+    for (uint32_t w = 0; w < SHARED_CHUNKS / 64; w++) {
+        uint64_t bits = 0;
+        const uint64_t *ao_w = po + w * 64, *an_w = pn + w * 64;
+        for (uint32_t b = 0; b < 64; b++) {
+            uint64_t a = __atomic_load_n(&ao_w[b], __ATOMIC_RELAXED);
+            uint64_t bv = __atomic_load_n(&an_w[b], __ATOMIC_RELAXED);
+            if (a == bv && (a & 1)) bits |= 1ull << b;
+        }
+        keep[w] = bits;
+        any |= bits;
     }
-    return any;
+    return any != 0;
 }
 
 static int entry_kept(const HvTlbEntry *e, const uint64_t keep[SHARED_CHUNKS / 64]) {

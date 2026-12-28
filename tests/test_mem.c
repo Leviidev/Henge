@@ -1,8 +1,10 @@
 #include "harness.h"
 
+#include <signal.h>
 #include <stdlib.h>
 
 #include "mmu.h"
+#include "window.h"
 
 DECLARE_PROGRAM(single);
 DECLARE_PROGRAM(stolen_mem);
@@ -159,11 +161,24 @@ static int test_mmio(HvMachine *m) {
     return bad;
 }
 
+static HvMachine *sig_m;
+static void win_sig(int sig, siginfo_t *info, void *ctx) {
+    if (hv_window_signal(sig_m, info, ctx)) return;
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
 int main(void) {
     setenv("HV_GROUPS", "1", 0); /* grouped accesses are off by default: test them here */
     setvbuf(stdout, NULL, _IONBF, 0);
     static HvMachine m;
     if (hv_machine_init(&m, 8 << 20) != 0) return 1;
+    if (hv_window_enabled()) {
+        sig_m = &m;
+        struct sigaction sa = {.sa_sigaction = win_sig, .sa_flags = SA_SIGINFO};
+        sigaction(SIGBUS, &sa, NULL);
+        sigaction(SIGSEGV, &sa, NULL);
+    }
     data = aligned_alloc(16384, DATA_SIZE);
     stack = aligned_alloc(16384, STACK_SIZE);
     pt = aligned_alloc(16384, PT_SIZE);

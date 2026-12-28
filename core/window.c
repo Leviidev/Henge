@@ -22,6 +22,7 @@
 #include <sys/ucontext.h>
 
 #include "machine.h"
+#include "mmu.h"
 
 #define WPAGE (1ull << HV_TLB_PAGE_BITS)
 /* One never-mapped page past the window: an access that starts in its last page and runs past the end faults
@@ -35,7 +36,8 @@ typedef struct HvWindow {
     uint64_t size;
     int lock;
     uint32_t n;
-    struct { uint64_t va; const uint8_t *host; uint8_t rw; } slot[SLOTS]; /* va 0: empty (page 0 is never mapped) */
+    uint16_t live[MAXPAGES];
+    struct { uint64_t va; const uint8_t *host; uint8_t rw; uint16_t pos; } slot[SLOTS]; /* va 0: empty (page 0 is never mapped) */
 } HvWindow;
 
 int hv_window_enabled(void) {
@@ -60,14 +62,20 @@ static int find(HvWindow *w, uint64_t va) {
 
 /* Remove slot i, moving later entries of its run back (no tombstones). */
 static void erase(HvWindow *w, uint32_t i) {
+    uint16_t p = w->slot[i].pos;
+    uint16_t last = w->live[--w->n];
+    if (p < w->n) {
+        w->live[p] = last;
+        w->slot[last].pos = p;
+    }
     w->slot[i].va = 0;
-    w->n--;
     for (uint32_t j = (i + 1) & (SLOTS - 1); w->slot[j].va; j = (j + 1) & (SLOTS - 1)) {
         uint32_t h = hash(w->slot[j].va);
         /* j's entry moves back to i unless its home lies cyclically in (i, j] */
         int stays = i <= j ? h > i && h <= j : h > i || h <= j;
         if (!stays) {
             w->slot[i] = w->slot[j];
+            w->live[w->slot[i].pos] = (uint16_t)i;
             w->slot[j].va = 0;
             i = j;
         }
@@ -82,11 +90,14 @@ static void drop_all_locked(HvWindow *w) {
     if (!w->n) return;
     if (w->n > 64) {
         mmap(w->base, w->size, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        for (uint32_t k = 0; k < w->n; k++) w->slot[w->live[k]].va = 0;
     } else {
-        for (uint32_t i = 0; i < SLOTS; i++)
-            if (w->slot[i].va) unmap_page(w, w->slot[i].va);
+        for (uint32_t k = 0; k < w->n; k++) {
+            uint32_t i = w->live[k];
+            unmap_page(w, w->slot[i].va);
+            w->slot[i].va = 0;
+        }
     }
-    for (uint32_t i = 0; i < SLOTS; i++) w->slot[i].va = 0;
     w->n = 0;
 }
 
@@ -159,14 +170,15 @@ void hv_window_drop_except(HvCpu *cpu, uint64_t lo, const uint64_t *keep, uint32
     HvWindow *w = cpu->pc_state ? cpu->pc_state->win : NULL;
     if (!w || !w->n) return;
     lock(w);
-    for (uint32_t i = 0; i < SLOTS;) {
+    for (uint32_t k = 0; k < w->n;) {
+        uint32_t i = w->live[k];
         uint64_t va = w->slot[i].va, c = (va - lo) >> 25;
-        if (va && !(c < nchunks && (keep[c / 64] >> (c % 64) & 1))) {
+        if (!(c < nchunks && (keep[c / 64] >> (c % 64) & 1))) {
             unmap_page(w, va);
-            erase(w, i); /* may move a later entry into i: look at i again */
+            erase(w, i); /* moves the last live entry into live[k]: check k again */
             continue;
         }
-        i++;
+        k++;
     }
     unlock(w);
 }
@@ -182,15 +194,16 @@ void hv_window_drop_range(HvCpu *cpu, uint64_t va, uint64_t len) {
         unlock(w);
         return;
     }
-    if ((end - first) >> HV_TLB_PAGE_BITS > SLOTS) { /* a big range: through the hash instead */
-        for (uint32_t i = 0; i < SLOTS;) {
+    if (((end - first) >> HV_TLB_PAGE_BITS) > w->n) { /* fewer live entries than pages in range: walk live[] */
+        for (uint32_t k = 0; k < w->n;) {
+            uint32_t i = w->live[k];
             uint64_t p = w->slot[i].va;
-            if (p && p < end && p + WPAGE > first) {
+            if (p < end && p + WPAGE > first) {
                 unmap_page(w, p);
                 erase(w, i);
                 continue;
             }
-            i++;
+            k++;
         }
     } else {
         for (uint64_t p = first; p < end; p += WPAGE) {
@@ -207,15 +220,19 @@ void hv_window_protect(HvCpu *cpu, const uint8_t *host_page) {
     HvWindow *w = cpu->pc_state ? cpu->pc_state->win : NULL;
     if (!w || !w->n) return;
     lock(w);
-    for (uint32_t i = 0; i < SLOTS; i++)
-        if (w->slot[i].va && w->slot[i].rw && w->slot[i].host == host_page) {
+    for (uint32_t k = 0; k < w->n; k++) {
+        uint32_t i = w->live[k];
+        if (w->slot[i].rw && w->slot[i].host == host_page) {
             mprotect(w->base + w->slot[i].va, WPAGE, PROT_READ);
             w->slot[i].rw = 0;
         }
+    }
     unlock(w);
 }
 
 static HvRam *ram_with(HvMachine *m, const uint8_t *host) {
+    HvRam *mr = m->main_ram;
+    if (mr && (uint64_t)(host - mr->host) < mr->size) return mr;
     for (int i = 0; i < m->nram; i++)
         if ((uint64_t)(host - m->ram[i].host) < m->ram[i].size) return &m->ram[i];
     return NULL;
@@ -245,7 +262,8 @@ static int map_page(HvWindow *w, uint64_t va, const uint8_t *host_page, int rw) 
     uint32_t j = hash(va);
     while (w->slot[j].va) j = (j + 1) & (SLOTS - 1);
     w->slot[j].va = va, w->slot[j].host = host_page, w->slot[j].rw = (uint8_t)rw;
-    w->n++;
+    w->slot[j].pos = (uint16_t)w->n;
+    w->live[w->n++] = (uint16_t)j;
     return 0;
 }
 
@@ -270,8 +288,12 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
     uint64_t va = (addr - (uint64_t)(uintptr_t)w->base) & ~(WPAGE - 1);
     int write = (uc->uc_mcontext->__es.__esr >> 6) & 1; /* WnR */
     int done = 0;
-    lock(w);
     HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
+    if (va && va < w->size && !m->watch_va && !m->watch_pa) {
+        int r0 = e->read_tag + HV_TLB_ADJ == va, w0 = e->write_tag + HV_TLB_ADJ == va;
+        if (!(write ? w0 : r0)) hv_tlb_refill(cpu, va, (uint32_t)(write ? 1 : 0));
+    }
+    lock(w);
     int r_ok = e->read_tag + HV_TLB_ADJ == va, w_ok = e->write_tag + HV_TLB_ADJ == va;
     if (va && va < w->size && !m->watch_va && !m->watch_pa && (write ? w_ok : r_ok)) {
         const uint8_t *host = (const uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);
