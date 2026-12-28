@@ -36,7 +36,7 @@ struct BootDisplay: View {
                             .foregroundStyle(.white)
                     }
                 }
-                GPUScreen(display: display, role: role, surface: surface,
+                GPUScreen(display: display, role: role, surface: surface, gpuLive: gpuLive,
                           matchScreenColors: matchScreenColors, brightness: screenBrightness)
                     .allowsHitTesting(false)
             }
@@ -89,6 +89,7 @@ private struct GPUScreen: UIViewRepresentable {
     let display: DisplayRouter
     let role: DisplayTargetSelection.Role
     let surface: UUID
+    let gpuLive: Bool
     let matchScreenColors: Bool
     let brightness: Double
     private static let srgb = CGColorSpace(name: CGColorSpace.sRGB)
@@ -150,7 +151,15 @@ private struct GPUScreen: UIViewRepresentable {
         // The guest's display profile is sRGB, and the presenter writes sRGB
         // values. A nil colorspace skips matching on wide-gamut iPad screens.
         metalLayer.colorspace = matchScreenColors ? Self.srgb : nil
-        view.alpha = CGFloat(min(max(brightness, 0.4), 1))
+        let clamped = CGFloat(min(max(brightness, 0.4), 1))
+        view.alpha = clamped
+        // Once macOS GPU scanout is live at full brightness, mark the CAMetalLayer opaque so iOS
+        // can use Direct-to-Display hardware scanout instead of a full-screen compositor pass.
+        let opaque = gpuLive && clamped >= 0.999
+        if view.isOpaque != opaque { view.isOpaque = opaque }
+        if metalLayer.isOpaque != opaque { metalLayer.isOpaque = opaque }
+        let bg: UIColor = opaque ? .black : .clear
+        if view.backgroundColor != bg { view.backgroundColor = bg }
     }
 
     func makeUIView(context: Context) -> Screen {
