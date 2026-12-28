@@ -72,6 +72,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     BOOL mapping_in_buffer; /* the buffer over them frees them */
     BOOL plain_buffer; /* the object is that buffer */
     uint32_t generation; /* a new mapping since: what was made from it is out of date */
+    uint64_t refreshed_exec; /* HvReplay->exec_seq when guest pages were last verified */
     HvObject *follows; /* made from this one's buffer */
     uint32_t follows_generation;
     uint64_t length;
@@ -125,6 +126,77 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
 }
 @end
 
+/* Flat ref -> HvObject* table for one guest task. Refs < HV_TASK_TABLE_MAX index directly into
+   a C array of __strong pointers to eliminate NSNumber boxing and NSDictionary hashing on hot
+   draw calls; larger refs fall back to an overflow dictionary. */
+enum { HV_TASK_TABLE_MAX = 65536, HV_TASK_CACHE_SIZE = 4 };
+
+@interface HvTaskTable : NSObject {
+@public
+    HvObject *__strong *refs;
+    uint32_t cap;
+    NSMutableDictionary<NSNumber *, HvObject *> *overflow;
+}
+@end
+
+@implementation HvTaskTable
+- (void)dealloc {
+    if (refs) {
+        for (uint32_t i = 0; i < cap; i++) refs[i] = nil;
+        free(refs);
+        refs = NULL;
+        cap = 0;
+    }
+}
+@end
+
+static BOOL task_table_grow(HvTaskTable *tbl, uint32_t ref) {
+    uint32_t new_cap = tbl->cap ? tbl->cap : 256;
+    while (new_cap <= ref)
+        new_cap = new_cap < (HV_TASK_TABLE_MAX / 2) ? new_cap * 2 : HV_TASK_TABLE_MAX;
+    HvObject *__strong *next = (HvObject *__strong *)calloc(new_cap, sizeof(*next));
+    if (!next) return NO;
+    for (uint32_t i = 0; i < tbl->cap; i++) {
+        next[i] = tbl->refs[i];
+        tbl->refs[i] = nil;
+    }
+    free(tbl->refs);
+    tbl->refs = next;
+    tbl->cap = new_cap;
+    return YES;
+}
+
+static inline HvObject *task_table_get(HvTaskTable *tbl, uint32_t ref) {
+    if (!tbl) return nil;
+    if (ref < tbl->cap) return tbl->refs[ref];
+    if (ref < HV_TASK_TABLE_MAX) return nil;
+    return tbl->overflow ? tbl->overflow[@(ref)] : nil;
+}
+
+static inline void task_table_set(HvTaskTable *tbl, uint32_t ref, HvObject *obj) {
+    if (!tbl) return;
+    if (ref < HV_TASK_TABLE_MAX) {
+        if (ref >= tbl->cap) {
+            if (!obj) return;
+            if (!task_table_grow(tbl, ref)) return;
+        }
+        tbl->refs[ref] = obj;
+        return;
+    }
+    if (obj) {
+        if (!tbl->overflow) tbl->overflow = [NSMutableDictionary new];
+        tbl->overflow[@(ref)] = obj;
+    } else if (tbl->overflow) {
+        [tbl->overflow removeObjectForKey:@(ref)];
+    }
+}
+
+static inline void task_table_remove(HvTaskTable *tbl, uint32_t ref) {
+    if (!tbl) return;
+    if (ref < tbl->cap) tbl->refs[ref] = nil;
+    else if (ref >= HV_TASK_TABLE_MAX && tbl->overflow) [tbl->overflow removeObjectForKey:@(ref)];
+}
+
 @class HvContext;
 
 @interface HvReplay : NSObject {
@@ -133,7 +205,9 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     dispatch_queue_t worker;
-    NSMutableDictionary<NSNumber *, NSMutableDictionary<NSNumber *, HvObject *> *> *tasks;
+    NSMutableDictionary<NSNumber *, HvTaskTable *> *tasks;
+    uint32_t task_cache_id[HV_TASK_CACHE_SIZE];
+    HvTaskTable *task_cache_tbl[HV_TASK_CACHE_SIZE];
     NSMutableDictionary<NSNumber *, id<MTLTexture>> *mapped_textures;
     NSMutableDictionary<NSNumber *, HvObject *> *surfaces;
     /* Multi-plane surfaces' host IOSurfaces by the guest memory they stand for: each process maps a surface
@@ -144,6 +218,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     NSMutableDictionary<NSString *, NSMutableData *> *planar_hashes; /* and what its planes held when last copied */
     NSMutableSet<NSString *> *complaints;
     uint64_t execs, draws, failed, heap_bytes, synced, remaps;
+    uint64_t exec_seq, exec_seq_counter; /* exec_seq is nonzero only while inside exec: */
     /* Work the GPU has not finished. Stamps are given back in the order they came: the
        GPU's completion handlers run in the order of commit. */
     _Atomic int inflight;
@@ -215,6 +290,60 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
 - (void)present:(uint64_t)mapping;
 - (void)screenChanged;
 @end
+
+static inline HvTaskTable *replay_task_table(HvReplay *r, uint32_t task, BOOL create) {
+    if (r->task_cache_tbl[0] && r->task_cache_id[0] == task) return r->task_cache_tbl[0];
+    for (int i = 1; i < HV_TASK_CACHE_SIZE; i++) {
+        if (r->task_cache_tbl[i] && r->task_cache_id[i] == task) {
+            HvTaskTable *hit = r->task_cache_tbl[i];
+            for (int j = i; j > 0; j--) {
+                r->task_cache_id[j] = r->task_cache_id[j - 1];
+                r->task_cache_tbl[j] = r->task_cache_tbl[j - 1];
+            }
+            r->task_cache_id[0] = task;
+            r->task_cache_tbl[0] = hit;
+            return hit;
+        }
+    }
+    if (!r->tasks) return nil;
+    NSNumber *key = @(task);
+    HvTaskTable *tbl = r->tasks[key];
+    if (!tbl) {
+        if (!create) return nil;
+        tbl = [HvTaskTable new];
+        r->tasks[key] = tbl;
+    }
+    for (int j = HV_TASK_CACHE_SIZE - 1; j > 0; j--) {
+        r->task_cache_id[j] = r->task_cache_id[j - 1];
+        r->task_cache_tbl[j] = r->task_cache_tbl[j - 1];
+    }
+    r->task_cache_id[0] = task;
+    r->task_cache_tbl[0] = tbl;
+    return tbl;
+}
+
+static inline void replay_task_delete(HvReplay *r, uint32_t task) {
+    for (int i = 0; i < HV_TASK_CACHE_SIZE; i++) {
+        if (r->task_cache_tbl[i] && r->task_cache_id[i] == task) {
+            for (int j = i; j < HV_TASK_CACHE_SIZE - 1; j++) {
+                r->task_cache_id[j] = r->task_cache_id[j + 1];
+                r->task_cache_tbl[j] = r->task_cache_tbl[j + 1];
+            }
+            r->task_cache_id[HV_TASK_CACHE_SIZE - 1] = 0;
+            r->task_cache_tbl[HV_TASK_CACHE_SIZE - 1] = nil;
+            break;
+        }
+    }
+    [r->tasks removeObjectForKey:@(task)];
+}
+
+static inline void replay_tasks_clear(HvReplay *r) {
+    for (int i = 0; i < HV_TASK_CACHE_SIZE; i++) {
+        r->task_cache_id[i] = 0;
+        r->task_cache_tbl[i] = nil;
+    }
+    r->tasks = nil;
+}
 
 /* What Metal asks while it reads a serialized pipeline. */
 @interface HvContext : NSObject {
@@ -317,6 +446,7 @@ static BOOL map_pages(HvReplay *r, uint32_t task, HvObject *o) {
     free(o->pages);
     o->pages = pages;
     o->mapped = (uint8_t *)base;
+    o->refreshed_exec = 0;
     return YES;
 }
 
@@ -333,13 +463,17 @@ static id<MTLBuffer> buffer_over_mapping(HvReplay *r, HvObject *o) {
 /* The guest's table for this range against what is mapped: a change means a new mapping. */
 static void refresh_pages(HvReplay *r, uint32_t task, HvObject *o) {
     if (!o->mapped) return;
+    if (r->exec_seq && o->refreshed_exec == r->exec_seq) return;
     uint64_t n = (o->length + 0x3fff) >> 14;
     uint32_t stack[256];
     uint32_t *now = n <= 256 ? stack : malloc(n * 4);
     hv_pvg_lite_task_pages(r->lite, task, o->vpage, n, now);
     BOOL same = memcmp(now, o->pages, n * 4) == 0;
     if (now != stack) free(now);
-    if (same) return;
+    if (same) {
+        o->refreshed_exec = r->exec_seq;
+        return;
+    }
     uint8_t *old = o->mapped;
     BOOL old_in_buffer = o->mapping_in_buffer;
     if (!map_pages(r, task, o)) return;
@@ -1316,9 +1450,8 @@ static void sync_iosurface(HvObject *s) {
     uint64_t list = hv_pvg_lite_task_objects(lite, task);
     uint32_t e[3];
     if (!list || hv_pvg_lite_task_read(lite, task, list + (uint64_t)ref * 12, e, 12)) return nil;
-    NSMutableDictionary *objs = tasks[@(task)];
-    if (!objs) tasks[@(task)] = objs = [NSMutableDictionary new];
-    HvObject *o = objs[@(ref)];
+    HvTaskTable *objs = replay_task_table(self, task, YES);
+    HvObject *o = task_table_get(objs, ref);
     if (o && !memcmp(o->entry, e, 12)) {
         /* macOS 14's driver names a surface before it writes the surface's description: try again a while.
            And it reuses surface ids: a texture over a surface that has since been replaced is made again. */
@@ -1331,7 +1464,7 @@ static void sync_iosurface(HvObject *s) {
             HvObject *again = [HvObject new];
             memcpy(again->entry, e, 12);
             again->retries = tries;
-            objs[@(ref)] = again;
+            task_table_set(objs, ref, again);
             uint64_t at = (uint64_t)e[2] << 32 | e[1];
             [self makeMappedTexture:again at:at task:task];
             static int told;
@@ -1344,7 +1477,7 @@ static void sync_iosurface(HvObject *s) {
     }
     o = [HvObject new];
     memcpy(o->entry, e, 12);
-    objs[@(ref)] = o;
+    task_table_set(objs, ref, o);
     uint32_t type = e[0] & 0xff, size = e[0] >> 8;
     uint64_t at = (uint64_t)e[2] << 32 | e[1];
     switch (type) {
@@ -1435,11 +1568,12 @@ static BOOL has_guest_pages(HvObject *o) {
     if (n < 8) return;
     uint32_t task = a[0], count = a[1];
     if (n < 8 + count * 4ull) return;
-    NSMutableDictionary *objs = tasks[@(task)];
+    HvTaskTable *objs = replay_task_table(self, task, NO);
+    if (!objs) return;
     id<MTLCommandBuffer> cb = nil;
     id<MTLBlitCommandEncoder> blit = nil;
     for (uint32_t i = 0; i < count; i++) {
-        HvObject *o = objs[@(a[2 + i])];
+        HvObject *o = task_table_get(objs, a[2 + i]);
         if (!o || !o->guest_backed || !o->host_valid) continue;
         if (!cb) cb = [queue commandBuffer];
         [self page:o toGuest:YES task:task blit:&blit commandBuffer:cb];
@@ -1455,11 +1589,13 @@ static BOOL has_guest_pages(HvObject *o) {
 /* {task, count, {ref, host invalid, host valid, guest invalid, guest valid}}. */
 - (void)invalidate:(const uint32_t *)a length:(uint32_t)n {
     if (n < 8 || n < 8 + a[1] * 8ull) return;
-    NSMutableDictionary *objs = tasks[@(a[0])];
+    HvTaskTable *objs = replay_task_table(self, a[0], NO);
+    if (!objs) return;
     const uint8_t *e = (const uint8_t *)(a + 2);
     for (uint32_t i = 0; i < a[1]; i++, e += 8) {
-        HvObject *o = objs[@(*(const uint32_t *)e)];
+        HvObject *o = task_table_get(objs, *(const uint32_t *)e);
         if (!o) continue;
+        o->refreshed_exec = 0;
         if (e[6]) o->guest_stale = YES;
         if (e[7]) o->guest_stale = NO;
         if (e[4]) o->host_valid = NO;
@@ -2299,6 +2435,7 @@ typedef struct {
     }
     const uint32_t *res = a + 3;
     const uint8_t *bufs = (const uint8_t *)(res + nres * 2);
+    exec_seq = ++exec_seq_counter;
     tracing = hv_pvg_trace_on() != 0;
     if (tracing) fprintf(stderr, "trace: exec task %u, %u resources, %u buffers\n", task, nres, nbuf);
     double t_begin = now_seconds();
@@ -2420,6 +2557,7 @@ typedef struct {
         fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %.0f s; encoding %.2f s, waiting for the GPU %.2f s\n", (unsigned long long)execs, (unsigned long long)draws, (unsigned long long)failed, (unsigned long long)synced, (unsigned long long)remaps, now_seconds() - t0, encode_time, gpu_wait_time);
         encode_time = gpu_wait_time = 0;
     }
+    exec_seq = 0;
     return YES;
 }
 
@@ -2943,7 +3081,7 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
         dispatch_sync(r->worker, ^{
             [r saveArchive];
             r->lite = NULL;
-            r->tasks = nil;
+            replay_tasks_clear(r);
             r->surfaces = nil;
             r->mapped_textures = nil;
             r->planar = nil;
@@ -2989,7 +3127,7 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                     } else [r complain:[NSString stringWithFormat:@"command 0x37 of %u bytes: %u resources, %u buffers do not fit", n, nres, nbuf]];
                 } else if ((op == 0x25 || op == 0x28) && n >= 8) { /* {task, ref} or {task, tag, size, ref} */
                     uint32_t ref = op == 0x25 ? args[1] : (n >= 16 ? args[3] : 0);
-                    [r->tasks[@(args[0])] removeObjectForKey:@(ref)];
+                    task_table_remove(replay_task_table(r, args[0], NO), ref);
                 } else if (op == 0x35 || op == 0x3e) {
                     [r synchronize:args length:n];
                 } else if (op == 0x34) {
@@ -3002,7 +3140,7 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                        flag in bit 0 (Apple's host: -[PGFIFO CmdDeleteTask] passes p[0] to deleteTaskID: as it is). Shifted here,
                        an ended process kept its objects and the next one given its id got its functions wherever an object-list
                        entry read the same: a vertex function in a fragment slot, and the GPU driver died (issue 102). */
-                    [r->tasks removeObjectForKey:@(args[0])];
+                    replay_task_delete(r, args[0]);
                 } else {
                     hv_pvg_lite_command(lite, cmd, len);
                     if (op == 8 && n >= 16) {
@@ -3021,6 +3159,7 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                     }
                 }
             } @catch (NSException *x) {
+                r->exec_seq = 0;
                 [r complain:[NSString stringWithFormat:@"exception: %@", x.reason]];
             }
             if (!gpu_completes) [r finishChannel:ch stamp:cmd[2]];
@@ -3157,15 +3296,27 @@ void hv_pvg_metal_quiesce(HvPvgMetal *m) {
             id<MTLBlitCommandEncoder> blit = nil;
             unsigned copied = 0;
             for (NSNumber *task in r->tasks) {
-                NSMutableDictionary<NSNumber *, HvObject *> *objs = r->tasks[task];
-                for (NSNumber *ref in objs) {
-                    HvObject *o = objs[ref];
-                    if (!o->guest_backed || !o->host_valid || !o->guest_stale) continue;
+                HvTaskTable *objs = r->tasks[task];
+                uint32_t tid = task.unsignedIntValue;
+                for (uint32_t ref = 0; ref < objs->cap; ref++) {
+                    HvObject *o = objs->refs[ref];
+                    if (!o || !o->guest_backed || !o->host_valid || !o->guest_stale) continue;
                     if (o->parent && o->parent->heap_whole) continue;
                     if (!cb) cb = [r->queue commandBuffer];
-                    [r page:o toGuest:YES task:task.unsignedIntValue blit:&blit commandBuffer:cb];
+                    [r page:o toGuest:YES task:tid blit:&blit commandBuffer:cb];
                     o->guest_stale = NO;
                     copied++;
+                }
+                if (objs->overflow) {
+                    for (NSNumber *ref in objs->overflow) {
+                        HvObject *o = objs->overflow[ref];
+                        if (!o->guest_backed || !o->host_valid || !o->guest_stale) continue;
+                        if (o->parent && o->parent->heap_whole) continue;
+                        if (!cb) cb = [r->queue commandBuffer];
+                        [r page:o toGuest:YES task:tid blit:&blit commandBuffer:cb];
+                        o->guest_stale = NO;
+                        copied++;
+                    }
                 }
             }
             [blit endEncoding];
