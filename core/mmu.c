@@ -36,10 +36,11 @@ static int read_desc(HvMachine *m, uint64_t pa, uint64_t *out) {
     return 0;
 }
 
-/* Per-vCPU 64-entry L2 page-walk cache (HV_WALK_CACHE). Caches valid L2->L3 host pointers
-   (each covers 32 MiB on macOS's 16 KB granule) keyed by (region, hi, granule, ttbr_base)
-   so entries survive user process switches and hits read L3 descriptors directly without ram_of.
-   Uses plain loops with no libc calls because this file is built with -mgeneral-regs-only. */
+/* Per-vCPU 128-entry (64 sets x 2 ways) L2 page-walk cache (HV_WALK_CACHE). Caches valid L2->L3
+   host pointers (each covers 32 MiB on macOS's 16 KB granule) keyed by (region, hi, granule,
+   ttbr_base) so entries survive user process switches and hits read L3 descriptors directly without
+   ram_of. Two ways per set fit inside one 128-byte Apple Silicon cache line. Uses plain loops with
+   no libc calls because this file is built with -mgeneral-regs-only. */
 static void wc_clear_all(HvPerCpu *p) {
     if (!p) return;
     for (int i = 0; i < HV_WALK_CACHE_SIZE; i++) p->wc_ent[i].tag = 0;
@@ -117,7 +118,7 @@ static void mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out,
 
     HvPerCpu *pc = (use_cache && levels >= 2) ? cpu->pc_state : NULL;
     uint64_t wc_tag = 0;
-    uint32_t wc_slot = 0;
+    uint32_t wc_base = 0;
     if (pc) {
         uint32_t gen = __atomic_load_n(&pc->wc_gen, __ATOMIC_ACQUIRE);
         if (gen != pc->wc_seen_gen) {
@@ -132,9 +133,15 @@ static void mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out,
         uint64_t va_in = va & (inputsize >= 64 ? ~0ull : ((1ull << inputsize) - 1));
         uint64_t region = va_in >> l2_shift;
         wc_tag = (region << 4) | ((uint64_t)hi << 3) | ((uint64_t)((g - 12) >> 1) << 1) | 1ull;
-        wc_slot = (uint32_t)((region ^ (region >> 6) ^ (ttbr_base >> 14) ^ ((uint64_t)hi << 5)) & (HV_WALK_CACHE_SIZE - 1));
-        if (pc->wc_ent[wc_slot].tag == wc_tag && pc->wc_ent[wc_slot].ttbr_base == ttbr_base) {
-            uint64_t val = pc->wc_ent[wc_slot].l3_val;
+        uint32_t wc_set = (uint32_t)((region ^ (region >> 6) ^ (ttbr_base >> 14) ^ ((uint64_t)hi << 5)) & (HV_WALK_CACHE_SETS - 1));
+        wc_base = wc_set * HV_WALK_CACHE_WAYS;
+        const HvWalkCacheEntry *w0 = &pc->wc_ent[wc_base];
+        const HvWalkCacheEntry *w1 = &pc->wc_ent[wc_base + 1];
+        const HvWalkCacheEntry *hit = (w0->tag == wc_tag && w0->ttbr_base == ttbr_base) ? w0
+                                    : (w1->tag == wc_tag && w1->ttbr_base == ttbr_base) ? w1
+                                                                                        : NULL;
+        if (hit) {
+            uint64_t val = hit->l3_val;
             l3_host = (const uint64_t *)(uintptr_t)(val & ~0xfffull);
             ap_table = (int)(val & 3);
             pxn_table = (int)((val >> 2) & 1);
@@ -175,9 +182,11 @@ static void mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out,
                 if (r && base + (1ull << g) - r->pa <= r->size) {
                     uintptr_t hp = (uintptr_t)(r->host + (base - r->pa));
                     if (!(hp & 0xfffull)) {
-                        pc->wc_ent[wc_slot].l3_val = (uint64_t)hp | (uint64_t)(ap_table & 3) | ((uint64_t)pxn_table << 2) | ((uint64_t)uxn_table << 3);
-                        pc->wc_ent[wc_slot].ttbr_base = ttbr_base;
-                        pc->wc_ent[wc_slot].tag = wc_tag;
+                        HvWalkCacheEntry *w0 = &pc->wc_ent[wc_base];
+                        if (w0->tag && (w0->tag != wc_tag || w0->ttbr_base != ttbr_base)) pc->wc_ent[wc_base + 1] = *w0;
+                        w0->l3_val = (uint64_t)hp | (uint64_t)(ap_table & 3) | ((uint64_t)pxn_table << 2) | ((uint64_t)uxn_table << 3);
+                        w0->ttbr_base = ttbr_base;
+                        w0->tag = wc_tag;
                     }
                 }
             }

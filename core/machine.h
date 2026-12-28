@@ -154,7 +154,9 @@ typedef struct HvTlbStash {
     HvTlbEntry *ent;
 } HvTlbStash;
 
-#define HV_WALK_CACHE_SIZE 64
+#define HV_WALK_CACHE_SETS 64
+#define HV_WALK_CACHE_WAYS 2
+#define HV_WALK_CACHE_SIZE (HV_WALK_CACHE_SETS * HV_WALK_CACHE_WAYS)
 typedef struct HvWalkCacheEntry {
     uint64_t tag;       /* valid when bit 0 is set: region << 4 | hi << 3 | granule << 1 | 1 */
     uint64_t ttbr_base; /* TTBR0/TTBR1 root PA (allows entries to survive user process switches) */
