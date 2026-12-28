@@ -161,13 +161,16 @@ typedef struct HvWalkCacheEntry {
     uint64_t tag;       /* valid when bit 0 is set: region << 4 | hi << 3 | granule << 1 | 1 */
     uint64_t ttbr_base; /* TTBR0/TTBR1 root PA (allows entries to survive user process switches) */
     uint64_t l3_val;    /* (uintptr_t)l3_host | ap_table[1:0] | pxn_table[2] | uxn_table[3] */
+    uint64_t pad;       /* 32 B/entry so both ways of a 2-way set share one 64 B half-line */
 } HvWalkCacheEntry;
+_Static_assert(sizeof(HvWalkCacheEntry) == 32, "HvWalkCacheEntry 2-way set alignment");
 
 typedef struct HvPerCpu {
     /* Interrupt lines into this CPU, driven by the GIC. First and together:
-       translated code reads both with one load (HvCpu.lines_ptr). */
-    int irq_line, fiq_line;
-    uint64_t *ijc;           /* indirect-branch cache tables (cpu->ijc points here) */
+       translated code reads both with one load (HvCpu.lines_ptr). Isolated on
+       its own 128 B Apple Silicon cache line from local-only IJC fields. */
+    _Alignas(128) int irq_line, fiq_line;
+    _Alignas(128) uint64_t *ijc; /* indirect-branch cache tables (cpu->ijc points here) */
     uint64_t ijc_pages[2][1024]; /* hashed bitmap of the user pages any process cached targets in (for all-ASID TLBIs) */
     /* Hashed bitmap of (page, salt) pairs with cached targets: a TLBI for one
        address space drops its entries only if that address space cached
@@ -206,20 +209,20 @@ typedef struct HvPerCpu {
     struct { uint32_t op1, crn, crm, op2; uint64_t xt; } req[64]; /* TLBIs to apply */
     uint32_t nijc_page;
     uint64_t ijc_page[16];       /* code changed: cached targets to forget (hv_ijc_drop_code_page), queued as req */
-    uint64_t req_seq, ack_seq;
+    _Alignas(128) uint64_t req_seq, ack_seq;
     /* active: inside the dispatcher loop (0 while parked: WFI, powered off, at a
        flush barrier). tlb_live: active and not itself waiting for acks, i.e. it
        may be using TLB entries right now. */
     int active, tlb_live;
     uint32_t ack_waiters;        /* CPUs asleep in hv_cpu_sync waiting for ack_seq to move (HV_SYNC_WAIT) */
-    uint32_t walk_seq;           /* odd while it walks page tables and fills its TLB (see hv_tlbi_drop_remote_va) */
+    _Alignas(128) uint32_t walk_seq; /* odd while it walks page tables and fills its TLB (see hv_tlbi_drop_remote_va) */
     uint64_t walk_page[8];       /* the page walk k (walk_seq 2k -> 2k+1) fills, at [k % 8]; HV_WALK_ANY: a process switch */
-    uint32_t ijc_seq;            /* odd while it checks a block's mapping in its TLB and caches it (hv_ijc_fill_checked) */
+    _Alignas(128) uint32_t ijc_seq;  /* odd while it checks a block's mapping in its TLB and caches it (hv_ijc_fill_checked) */
     uint32_t thread;             /* its host thread (mach_port_t), for --stats: is a CPU waited for running at all */
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
     HvTlbStash stash[HV_STASHES];
     uint64_t stash_clock;
-    HvWalkCacheEntry wc_ent[HV_WALK_CACHE_SIZE];
+    _Alignas(64) HvWalkCacheEntry wc_ent[HV_WALK_CACHE_SIZE];
     uint64_t wc_tcr;
     uint32_t wc_gen, wc_seen_gen;
 } HvPerCpu;
@@ -237,11 +240,11 @@ typedef struct HvMachine {
     int nmmio;
 
     HvJitRegion jit;
-    HvBlock *hash[HV_BLOCK_HASH];
+    _Alignas(128) HvBlock *hash[HV_BLOCK_HASH];
     HvBlock *blocks;
     int nblocks;
     uint32_t max_blocks, max_slots; /* sized from the JIT region (machine.c) */
-    int flush_pending;   /* set by helpers; the dispatcher flushes once the block has left */
+    _Alignas(128) int flush_pending; /* set by helpers; the dispatcher flushes once the block has left */
 
     void *gic;
     /* Devices: called between blocks every so often and while the CPU waits.
