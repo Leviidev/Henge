@@ -1698,6 +1698,8 @@ static int is_fp_insn(uint32_t insn) {
 }
 
 /* Returns 1 if the instruction ends the block. */
+static int is_tpidr_mrs(uint32_t insn, uint32_t flags, int log);
+
 static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
     /* One verified CSET in EL1: the helper lets the policy replace only the
        answer observed by selected account/activation/cloud processes. */
@@ -1737,8 +1739,11 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         translate_mem(e, insn, pc);
         return 0;
     case HV_INSN_SYSREG:
+        if (translate_sysreg_inline(e, insn, pc)) {
+            if (!is_tpidr_mrs(insn, e->flags, e->m->log) || is_stolen(insn & 31)) e->pin_grp = -1;
+            return 0;
+        }
         e->pin_grp = -1;
-        if (translate_sysreg_inline(e, insn, pc)) return 0;
         if (((insn >> 21) & 1) && ((insn >> 19) & 3)) { /* MRS */
             put_helper(e, pc, insn, HV_OP_MRS);
             return 0;
@@ -1968,10 +1973,20 @@ static void emit_ool(Emit *e) {
    ALU and SIMD (writing at most Rd), PC-relative, PAC, prefetches and other
    loads and stores; anything else ends every group. */
 static int group_op(const HvMemOp *op) {
-    if (!((op->kind == HV_MEM_SINGLE || op->kind == HV_MEM_PAIR) && !op->align && !op->unpriv && op->bytes <= 64))
+    if (!((op->kind == HV_MEM_SINGLE || op->kind == HV_MEM_PAIR || op->kind == HV_MEM_LDRA) && !op->align && !op->unpriv && op->bytes <= 64))
         return 0;
     if (op->mode == HV_ADDR_OFFSET) return 1;
     return (op->mode == HV_ADDR_PRE || op->mode == HV_ADDR_POST) && (op->rn == 31 || !is_stolen(op->rn));
+}
+
+/* 1 if `insn` is an inline MRS of TPIDR_EL0/TPIDRRO_EL0 (or TPIDR_EL1 at EL1), which touches only Rt. */
+static int is_tpidr_mrs(uint32_t insn, uint32_t flags, int log) {
+    if (log >= 3 || ((insn >> 19) & 3) == 0 || !((insn >> 21) & 1)) return 0;
+    uint32_t reg = (insn >> 5) & 0xffff;
+    if (reg == (3u << 14 | 3u << 11 | 13u << 7 | 0u << 3 | 2u)) return 1; /* TPIDR_EL0 */
+    if (reg == (3u << 14 | 3u << 11 | 13u << 7 | 0u << 3 | 3u)) return 1; /* TPIDRRO_EL0 */
+    if ((flags & HV_BLOCK_EL1) && reg == (3u << 14 | 0u << 11 | 13u << 7 | 0u << 3 | 4u)) return 1; /* TPIDR_EL1 */
+    return 0;
 }
 
 static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {
@@ -2032,6 +2047,16 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
             continue;
         }
         if (kind == HV_INSN_PREFETCH) continue;
+        if (kind == HV_INSN_BARRIER) {
+            uint32_t op2 = (insn >> 5) & 7;
+            if (op2 == 4 || op2 == 5 || op2 == 7) continue; /* DSB, DMB, SB: 1 host word, no GPR writes */
+            break;
+        }
+        if (kind == HV_INSN_SYSREG && is_tpidr_mrs(insn, e->flags, e->m->log)) {
+            int rt = insn & 31;
+            if (rt < 31) KILL(rt);
+            continue;
+        }
         if (kind != HV_INSN_MEMORY) break;
         HvMemOp op;
         if (hv_mem_decode(insn, &op) != 0) break;
@@ -2110,7 +2135,9 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                             if (r == 15 || r == 18 || r == 28) need = 1;
                         }
                 }
-            } else if (kind != HV_INSN_PREFETCH) {
+            } else if (kind == HV_INSN_SYSREG) {
+                if (is_stolen(insn & 31)) need = 1;
+            } else if (kind != HV_INSN_PREFETCH && kind != HV_INSN_BARRIER) {
                 need = 1;
             }
         }
