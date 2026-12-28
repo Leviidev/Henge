@@ -42,6 +42,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old_ttbr0, uint64_t new_ttbr0); /* 
 void hv_tlb_stash_drop(HvCpu *cpu, int asid); /* asid -1: all */
 /* Empty the indirect-branch cache for all user (0) or for kernel (1) VAs. */
 void hv_ijc_reset(HvCpu *cpu, int kernel);
+void hv_ijc_drop_code_range(HvCpu *cpu, const void *lo, const void *hi);
 /* The indirect-branch cache slot of a tag (VA ^ salt); translated code computes the same. */
 /* The cache is two-way: a tag's set is two entries, this one (way 0, the one
    filled last) and the next. */

@@ -162,6 +162,37 @@ static uint32_t hint_slot(uint64_t key) {
     return (uint32_t)((key * 0x9e3779b97f4a7c15ull) >> 52);
 }
 
+/* Drop only IJC and return-table entries pointing into an evicted JIT segment [lo, hi).
+   Preserves surviving segments' branch predictions while leaving zero dangling code pointers. */
+void hv_ijc_drop_code_range(HvCpu *cpu, const void *lo, const void *hi) {
+    uintptr_t lo_a = (uintptr_t)lo, hi_a = (uintptr_t)hi;
+    HvPerCpu *p = cpu->pc_state;
+    if (p) {
+        size_t nslots = HV_IJC_TABLE_BYTES / 16;
+        for (int t = 0; t < HV_IJC_TABLES; t++) {
+            if (!(p->ijc_tables_used & (1u << t))) continue;
+            uint64_t *tab = p->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8);
+            for (size_t i = 0; i < nslots; i++) {
+                uintptr_t code = (uintptr_t)tab[i * 2 + 1];
+                if (code >= lo_a && code < hi_a) {
+                    tab[i * 2] = 0;
+                    tab[i * 2 + 1] = 0;
+                }
+            }
+        }
+    }
+    size_t ret_n = HV_RET_TAB_BYTES / 16;
+    for (int t = 0; t < HV_IJC_TABLES; t++) {
+        uint64_t *rt = (uint64_t *)cpu->ret_tab[t];
+        for (size_t i = 0; i < ret_n; i++) {
+            uintptr_t code = (uintptr_t)rt[i * 2 + 1];
+            if (code >= lo_a && code < hi_a) {
+                rt[i * 2] = 0;
+                rt[i * 2 + 1] = 0;
+            }
+        }
+    }
+}
 static void ijc_clear(HvCpu *cpu, int kernel) {
     if (!cpu->pc_state) return;
     memset(cpu->pc_state->ijc_hint[kernel], 0, sizeof cpu->pc_state->ijc_hint[kernel]);
@@ -1034,6 +1065,7 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
         b = hv_block_find(m, hv_block_hash(va, pa, flags), va, pa, flags, gen);
         if (!b) FAIL(3);
 #undef FAIL
+        if (m->jit.seg_words) __atomic_add_fetch(&m->seg_hits[hv_jit_seg_of(m, b->code)], 1, __ATOMIC_RELAXED);
         pcs->jc[j].va = va, pcs->jc[j].b = b;
     }
     if (m->stats_interval) { /* what the fill replaces, as the dispatcher counts it */
