@@ -368,6 +368,23 @@ PROGRAM groups
     ldr x14, [x12]
     str x13, [x12, #8]
     ldp x16, x17, [x12, #-16]
+    // Frame-pointer alias (mov x29, sp) sharing sp's group, plus stolen base (x28) and post-branch superblock grouping.
+    stp x29, x30, [sp, #-0x20]!
+    mov x29, sp
+    stp x19, x20, [sp, #0x10]
+    ldr x1, [x29, #0x10]
+    ldr x2, [x29, #0x18]
+    add x28, x0, #0x400
+    str x1, [x28, #0]
+    str x2, [x28, #8]
+    ldr x3, [x28, #0]
+    ldr x4, [x28, #8]
+    cbz x1, 1f
+    ldr x5, [x28, #0]
+    str x4, [x28, #16]
+    ldr x19, [x28, #16]
+1:  ldp x19, x20, [sp, #0x10]
+    ldp x29, x30, [sp], #0x20
     // Base overwritten by a load in the group.
     ldr x12, [x12, #-8]
 END groups

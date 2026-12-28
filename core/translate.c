@@ -66,7 +66,7 @@ typedef struct {
 #define GROUP_INSNS 48    /* and instructions */
 typedef struct {
     int32_t lo, hi;       /* bytes touched, relative to the base at the first access */
-    uint8_t store, base, slot, live;
+    uint8_t store, base, slot, live, need_slot;
     uint16_t first, last, end;
     uint32_t copy_at;
 } Group;
@@ -828,6 +828,7 @@ static void put_hoisted_check(Emit *e, uint32_t bare, uint64_t target, uint64_t 
 /* Ends the block (returns 1), or 0 for a conditional branch the block goes on past. */
 static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     if ((insn & 0x7c000000) == 0x14000000) { /* B, BL */
+        e->pin_grp = -1;
         uint64_t target = pc + (sext(insn & 0x3ffffff, 26) << 2);
         if (insn >> 31) {
             if (use_ras(e)) put_call(e, pc + 4);
@@ -840,14 +841,19 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         uint64_t target = pc + (sext((insn >> 5) & 0x7ffff, 19) << 2);
         uint32_t cond = insn & 0xf;
         if (cond >= 14) {
+            e->pin_grp = -1;
             put_branch_exit(e, target, 1);
             return 1;
         }
         int hoist = hoist_check(e, target, pc);
-        if (hoist) put_hoisted_check(e, 0x54000000u | cond, target, pc);
+        if (hoist) {
+            e->pin_grp = -1;
+            put_hoisted_check(e, 0x54000000u | cond, target, pc);
+        }
         put(e, 0x54000000u | cond);
         put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
         if (superblocks() && go_on(e, pc)) return 0;
+        e->pin_grp = -1;
         put_branch_exit(e, pc + 4, 1);
         return 1;
     }
@@ -858,13 +864,18 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     int rt = insn & 0x1f;
     if (!is_stolen(rt)) {
         int hoist = hoist_check(e, target, pc);
-        if (hoist) put_hoisted_check(e, bare, target, pc);
+        if (hoist) {
+            e->pin_grp = -1;
+            put_hoisted_check(e, bare, target, pc);
+        }
         put(e, bare);
         put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
         if (superblocks() && go_on(e, pc)) return 0;
+        e->pin_grp = -1;
         put_branch_exit(e, pc + 4, 1);
         return 1;
     }
+    e->pin_grp = -1;
     uint8_t s = 15; /* free scratch: the spill below is empty */
     spill(e, &s, 1);
     put(e, LDR_X(s, 28, slot_of(rt)));
@@ -1014,6 +1025,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             if (op.rn == 31) {
                 if (lo) put_add_imm(e, 6, 31, lo);
                 else put(e, ADD_SP_TO(6));
+            } else if (is_stolen(op.rn)) {
+                put(e, LDR_X(6, 28, slot_of(op.rn)));
+                if (lo) put_add_imm(e, 6, 6, lo);
             } else if (lo) {
                 put_add_imm(e, 6, op.rn, lo);
             } else {
@@ -1027,13 +1041,19 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             put(e, CBNZ_X(15));
             put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)gid, .nrestore = 3, .restore = {6, 7, 15}});
             put(e, LDR_X(15, 7, gtlb + 24));
-            put(e, STR_X(15, 28, HV_CPU_GADDEND + 8 * grp->slot));
+            if (grp->need_slot) put(e, STR_X(15, 28, HV_CPU_GADDEND + 8 * grp->slot));
             put(e, ADD_LSL(15, ch, 15, 0)); /* x15 = host address of base_at_first + grp->lo */
         } else if (e->pin_grp != gid) {
             /* Pinned x15 was clobbered by an intervening instruction: reload gaddend and re-pin hb in x15. */
             e->pin_grp = -1;
-            put(e, LDR_X(15, 28, HV_CPU_GADDEND + 8 * grp->slot));
-            put(e, op.rn == 31 ? ADD_EXT(15, 31, 15, 3, 0) : ADD_LSL(15, op.rn, 15, 0));
+            if (is_stolen(op.rn)) {
+                put(e, LDR_X(6, 28, slot_of(op.rn)));
+                put(e, LDR_X(15, 28, HV_CPU_GADDEND + 8 * grp->slot));
+                put(e, ADD_LSL(15, 6, 15, 0));
+            } else {
+                put(e, LDR_X(15, 28, HV_CPU_GADDEND + 8 * grp->slot));
+                put(e, op.rn == 31 ? ADD_EXT(15, 31, 15, 3, 0) : ADD_LSL(15, op.rn, 15, 0));
+            }
             int64_t cur_delta = (int64_t)e->goff[e->cur_i] - (op.mode == HV_ADDR_POST ? 0 : op.imm);
             int64_t shift = (int64_t)grp->lo - cur_delta;
             if (shift) put_add_imm(e, 15, 15, shift);
@@ -1111,6 +1131,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         if (op.rn == 31) {
             if (lo) put_add_imm(e, A, 31, lo); /* ADD/SUB (immediate) read SP as register 31 */
             else put(e, ADD_SP_TO(A));
+        } else if (is_stolen(op.rn)) {
+            put(e, LDR_X(A, 28, slot_of(op.rn)));
+            if (lo) put_add_imm(e, A, A, lo);
         } else if (lo) {
             put_add_imm(e, A, op.rn, lo);
         } else {
@@ -1128,7 +1151,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put(e, ADD_LSL(A, ch, U, 0)); /* host address of base + lo */
     } else if (role == 2) {
         put(e, LDR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
-        put(e, op.rn == 31 ? ADD_EXT(A, 31, U, 3, 0) : ADD_LSL(A, op.rn, U, 0)); /* host address of the base */
+        if (is_stolen(op.rn)) {
+            put(e, LDR_X(A, 28, slot_of(op.rn)));
+            put(e, ADD_LSL(A, A, U, 0));
+        } else {
+            put(e, op.rn == 31 ? ADD_EXT(A, 31, U, 3, 0) : ADD_LSL(A, op.rn, U, 0)); /* host address of the base */
+        }
     }
     /* Grouped: A + gimm is the host address (the access encodes gimm when it can). */
     int64_t gimm = role ? (op.mode == HV_ADDR_POST ? 0 : op.imm) - (role == 1 ? grp->lo : 0) : 0;
@@ -1940,9 +1968,10 @@ static void emit_ool(Emit *e) {
    ALU and SIMD (writing at most Rd), PC-relative, PAC, prefetches and other
    loads and stores; anything else ends every group. */
 static int group_op(const HvMemOp *op) {
-    return (op->kind == HV_MEM_SINGLE || op->kind == HV_MEM_PAIR) && !op->align && !op->unpriv &&
-           (op->mode == HV_ADDR_OFFSET || op->mode == HV_ADDR_PRE || op->mode == HV_ADDR_POST) &&
-           (op->rn == 31 || !is_stolen(op->rn)) && op->bytes <= 64;
+    if (!((op->kind == HV_MEM_SINGLE || op->kind == HV_MEM_PAIR) && !op->align && !op->unpriv && op->bytes <= 64))
+        return 0;
+    if (op->mode == HV_ADDR_OFFSET) return 1;
+    return (op->mode == HV_ADDR_PRE || op->mode == HV_ADDR_POST) && (op->rn == 31 || !is_stolen(op->rn));
 }
 
 static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {
@@ -1956,23 +1985,36 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
 #define KILL(r) (cur[(r) & 31] = -1)
     for (uint32_t i = 0; i < max && i < HV_MAX_BLOCK_INSNS; i++) {
         uint32_t insn = code[i];
-        if (i > 0 && (va + 4ull * i == e->m->stop_pc || va + 4ull * i == e->m->stop_pc2)) break;
+        uint64_t pc = va + 4ull * i;
+        if (i > 0 && (pc == e->m->stop_pc || pc == e->m->stop_pc2)) break;
         HvInsnKind kind = hv_classify(insn);
         if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) break;
+        if (kind == HV_INSN_BRANCH) {
+            /* Under HV_SUPERBLOCKS=1, conditional branches continue the block: close active groups
+               before the branch so fallback copies never span a branch, then keep planning after it. */
+            int cond = (insn & 0x7c000000) != 0x14000000 &&
+                       ((insn & 0xff000000) != 0x54000000 || (insn & 0xf) < 14);
+            if (!superblocks() || !cond || ((pc + 4) & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != e->page || i + 1 >= 48)
+                break;
+            for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
+            continue;
+        }
         if (kind == HV_INSN_COPY) {
             uint32_t fields = hv_gpr_fields(insn);
             /* SIMD/FP ops, hints, and CMP/CMN/TST/CCMP/CCMN write no GPR; XZR destinations never write SP. */
             if (!(fields & HV_FIELD_RD)) continue;
             int rd = insn & 31;
             if (rd == 31 && !(fields & HV_FIELD_RD_SP)) continue;
-            /* 64-bit ADD/SUB Xd, Xd, #imm (including SP prologue/epilogue adjustments): keep the group alive. */
+            /* 64-bit ADD/SUB Xd, Xn, #imm (including SP adjustments and frame-pointer MOV X29, SP):
+               keep Xd in Xn's group with updated offset delta. */
             if ((insn & 0xbf800000u) == 0x91000000u) {
                 int rn = (insn >> 5) & 31;
-                if (rd == rn && cur[rd] >= 0) {
+                if (cur[rn] >= 0) {
                     int64_t imm = (int64_t)((insn >> 10) & 0xfff) << (((insn >> 22) & 1) ? 12 : 0);
                     if ((insn >> 30) & 1) imm = -imm;
-                    int64_t next_d = delta[rd] + imm;
+                    int64_t next_d = delta[rn] + imm;
                     if (next_d >= -GROUP_SPAN && next_d <= GROUP_SPAN) {
+                        cur[rd] = cur[rn];
                         delta[rd] = next_d;
                         continue;
                     }
@@ -2029,12 +2071,57 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         if (op.kind == HV_MEM_VEC_MULTI || op.kind == HV_MEM_VEC_SINGLE) KILL(op.rn);
     }
 #undef KILL
-    /* A group needs a second access; then a slot of its own while it lives. */
+    /* A group needs a second access. Determine whether x15 can ever be clobbered before g->last;
+       if not, role 1 keeps the host base pinned in x15 for the whole stretch and skips gaddend. */
+    for (uint32_t k = 0; k < e->ngrp; k++) {
+        Group *g = &e->grp[k];
+        g->live = g->last > g->first ? 1 : 0;
+        g->need_slot = 0;
+    }
     uint16_t slot_free[GROUP_SLOTS] = {0};
     for (uint32_t k = 0; k < e->ngrp; k++) {
         Group *g = &e->grp[k];
+        if (!g->live) continue;
+        int need = hv_knob[HV_K_TEST3] ? 1 : 0;
+        for (uint32_t i = g->first; i <= g->last && !need; i++) {
+            uint32_t insn = code[i];
+            if (i < g->last && e->gid[i] == (int)k) {
+                HvMemOp op;
+                if (hv_mem_decode(insn, &op) == 0 && op.kind == HV_MEM_PAIR && !op.vec &&
+                    is_stolen(op.rt) && is_stolen(op.rt2) && op.rt != op.rt2)
+                    need = 1;
+            }
+            if (i == g->first) continue;
+            if (e->gid[i] >= 0 && e->gid[i] != (int)k && e->grp[e->gid[i]].live) {
+                need = 1;
+                break;
+            }
+            HvInsnKind kind = hv_classify(insn);
+            if (kind == HV_INSN_MEMORY) {
+                if (e->gid[i] < 0) need = 1;
+            } else if (kind == HV_INSN_LOAD_LITERAL || kind == HV_INSN_PAC) {
+                need = 1;
+            } else if (kind == HV_INSN_PCREL) {
+                if ((insn & 31) == 15 || (insn & 31) == 18 || (insn & 31) == 28) need = 1;
+            } else if (kind == HV_INSN_COPY) {
+                uint32_t f = hv_gpr_fields(insn);
+                if (!f) {
+                    if ((insn & 0x1c000000) == 0x10000000 || (insn & 0x0e000000) == 0x0a000000) need = 1;
+                } else {
+                    for (int fi = 0; fi < 4; fi++)
+                        if (f & (1u << fi)) {
+                            int r = hv_field_reg(insn, fi);
+                            if (r == 15 || r == 18 || r == 28) need = 1;
+                        }
+                }
+            }
+        }
+        g->need_slot = (uint8_t)need;
+        if (!need) {
+            g->slot = 0;
+            continue;
+        }
         g->live = 0;
-        if (g->last == g->first) continue;
         for (int s = 0; s < GROUP_SLOTS; s++)
             if (slot_free[s] <= g->first) {
                 g->slot = (uint8_t)s, g->live = 1;
