@@ -2,6 +2,7 @@
 
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <pthread/qos.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -254,6 +255,8 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
         ack_wake(s);
     }
     int sleep = hv_knob[HV_K_SYNCWAIT], probed = !t0, probed_long = !t0;
+    pthread_override_t ov = NULL;
+    int ov_tried = 0;
     if (s) __atomic_store_n(&s->phase, HV_PHASE_SYNC, __ATOMIC_RELAXED);
     for (uint32_t spins = 0;; spins++) {
         uint64_t ack = __atomic_load_n(&t->ack_seq, __ATOMIC_ACQUIRE);
@@ -277,15 +280,21 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
         if (!__atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST)) break; /* parked: it does the work before it runs again */
         if (self) hv_cpu_process_requests(self);
         if (sleep && spins >= 64) {
+            if (!ov_tried) {
+                ov_tried = 1;
+                pthread_t tp = __atomic_load_n(&t->pthread, __ATOMIC_ACQUIRE);
+                if (tp) ov = pthread_override_qos_class_start_np(tp, QOS_CLASS_USER_INTERACTIVE, 0);
+            }
             __atomic_add_fetch(&t->ack_waiters, 1, __ATOMIC_SEQ_CST);
-            /* Asleep until ack_seq's low word moves or 100 us pass (a missed wake costs no more than that). */
+            /* Asleep until ack_seq's low word moves or 2000 us pass (ack_wake wakes immediately). */
             if (__atomic_load_n(&t->ack_seq, __ATOMIC_SEQ_CST) == ack && __atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST))
-                __ulock_wait(HV_UL_COMPARE_AND_WAIT | HV_ULF_NO_ERRNO, &t->ack_seq, (uint32_t)ack, 100);
+                __ulock_wait(HV_UL_COMPARE_AND_WAIT | HV_ULF_NO_ERRNO, &t->ack_seq, (uint32_t)ack, 2000);
             __atomic_sub_fetch(&t->ack_waiters, 1, __ATOMIC_SEQ_CST);
         } else if (spins > 200) {
             sched_yield();
         }
     }
+    if (ov) pthread_override_qos_class_end_np(ov);
     if (s) {
         __atomic_store_n(&s->tlb_live, 1, __ATOMIC_SEQ_CST);
         hv_cpu_process_requests(self); /* anything that came in while we were not live */

@@ -1,7 +1,9 @@
 #ifndef HENGEVM_GICV3_H
 #define HENGEVM_GICV3_H
 
+#include <os/lock.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 
 #include "machine.h"
@@ -16,11 +18,14 @@ typedef struct HvGicActive {
     uint8_t prio, group;
 } HvGicActive;
 
-/* One CPU's redistributor (its SGIs and PPIs) and CPU interface. */
+/* One CPU's redistributor (its SGIs and PPIs) and CPU interface.
+   Aligned to 128 bytes so adjacent vCPUs never false-share cache lines. */
 typedef struct HvGicCpu {
+    _Alignas(128) os_unfair_lock lock; /* protects banked per-CPU state; lock order: g->mu -> cpu[c].lock */
+    _Atomic uint32_t spi_pending_cnt;  /* pending (enabled & !active) SPIs currently routed to this CPU */
     uint8_t group[32], grpmod[32], enabled[32], latch[32], level[32], active[32], priority[32], edge[32];
     uint32_t waker;
-    uint32_t ppi_on;             /* SGIs/PPIs that may be enabled (superset, in former alignment padding) */
+    uint32_t ppi_on;             /* SGIs/PPIs that may be enabled (superset) */
     uint64_t pmr, bpr0, bpr1, icc_ctlr, igrpen0, igrpen1, sre;
     uint64_t ap0r, ap1r;         /* active priority bits, one per priority level >> 3 */
     HvGicActive stack[32];       /* acknowledged, not yet priority-dropped */
@@ -29,7 +34,8 @@ typedef struct HvGicCpu {
 
 typedef struct HvGic {
     HvMachine *m;
-    pthread_mutex_t mu;            /* the GIC's own lock (see gicv3.c) */
+    pthread_mutex_t mu;            /* distributor SPI lock (canonical order: g->mu -> cpu[c].lock) */
+    uint8_t spi_counted[HV_GIC_NUM_IRQS]; /* 0 = not counted; c + 1 = counted in cpu[c].spi_pending_cnt */
     uint32_t ctlr;                 /* GICD_CTLR */
     /* SPIs (INTIDs 32 and up; entries below 32 are unused: see HvGicCpu) */
     uint8_t group[HV_GIC_NUM_IRQS];

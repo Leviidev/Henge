@@ -202,8 +202,8 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
     case R(3, 0, 1, 0, 2): cpu->cpacr_el1 = v; return 0;
     case R(3, 0, 2, 0, 0): { /* a process switch */
         uint64_t old = cpu->ttbr0_el1;
-        cpu->ttbr0_el1 = v;
-        if (old != v) cpu->ttbr0_changed_at = mach_absolute_time();
+        if (old == v) return 0;
+        cpu->ttbr0_changed_at = mach_absolute_time();
         hv_tlb_switch_user(cpu, old, v);
         hv_ijc_switch(cpu);
         return 0;
@@ -242,12 +242,24 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
     case R(3, 0, 14, 1, 0): cpu->cntkctl_el1 = v; cpu->el0_cnt = (uint32_t)(v & 3); return 0;
     case R(2, 0, 0, 2, 2): cpu->mdscr_el1 = v; return 0;
     case R(3, 2, 0, 0, 0): cpu->csselr_el1 = v & 0xf; return 0;
-    case R(3, 3, 14, 2, 0): cpu->cntp_cval = counter() + (uint64_t)(int64_t)(int32_t)v; break;
+    case R(3, 3, 14, 2, 0):
+        cpu->cntp_cval = counter() + (uint64_t)(int64_t)(int32_t)v;
+        if (!(cpu->cntp_ctl & 1)) return 0;
+        break;
     case R(3, 3, 14, 2, 1): cpu->cntp_ctl = v & 3; break;
-    case R(3, 3, 14, 2, 2): cpu->cntp_cval = v; break;
-    case R(3, 3, 14, 3, 0): cpu->cntv_cval = counter() - cpu->cntvoff + (uint64_t)(int64_t)(int32_t)v; break;
+    case R(3, 3, 14, 2, 2):
+        cpu->cntp_cval = v;
+        if (!(cpu->cntp_ctl & 1)) return 0;
+        break;
+    case R(3, 3, 14, 3, 0):
+        cpu->cntv_cval = counter() - cpu->cntvoff + (uint64_t)(int64_t)(int32_t)v;
+        if (!(cpu->cntv_ctl & 1)) return 0;
+        break;
     case R(3, 3, 14, 3, 1): cpu->cntv_ctl = v & 3; break;
-    case R(3, 3, 14, 3, 2): cpu->cntv_cval = v; break;
+    case R(3, 3, 14, 3, 2):
+        cpu->cntv_cval = v;
+        if (!(cpu->cntv_ctl & 1)) return 0;
+        break;
     default: goto other;
     }
     /* Timer outputs follow their registers at once, as in hardware: a masked
@@ -496,6 +508,7 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                walk or cache fill of theirs raced; one that may be running code
                from the page is made to leave its block. */
             int by_va = crn == 8 && op1 == 0 && (crm == 1 || crm == 3) && (op2 & 1);
+            int by_asid = crn == 8 && op1 == 0 && (crm == 1 || crm == 3) && op2 == 2;
             uint64_t va = (uint64_t)((int64_t)((xt & 0xfffffffffffull) << 20) >> 8);
             int asid = op2 == 3 || op2 == 7 ? -1 : (int)(xt >> 48);
             /* A small range (RVAE1IS and kin): page by page, the same way. */
@@ -516,6 +529,15 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                 /* Done from here entirely if it can be; else c does it, and we wait.
                    A drop that raced a page walk or cache fill of c's (they are
                    short) is tried again a few times first. */
+                if (by_asid) {
+                    int r = 0;
+                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_asid(c, (uint16_t)(xt >> 48))) == 0; t++)
+                        for (int s = 0; s < 64; s++) __asm__ volatile("yield");
+                    if (r == 1) continue;
+                    if (m->stats_interval) m->stats.posted_kind[r < 0 ? 2 : 0]++;
+                    seq[i] = hv_cpu_post_tlbi(c, op1, crn, crm, op2, xt);
+                    continue;
+                }
                 int done = npages > 0, why = !npages ? (by_range ? 1 : 2) : 0;
                 if (done && npages > 1 && hv_knob[HV_K_RANGEDROP] > 0) {
                     int r = 0;
