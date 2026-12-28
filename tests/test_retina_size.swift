@@ -42,6 +42,46 @@ struct RetinaSizeTests {
         check("iPhone, whole panel", RetinaSize.panel(nativePixels: size(1206, 2622), nativeScale: 3), (2616, 1200))
         check("iPhone, landscape space", RetinaSize.live(points: size(874, 402), nativeScale: 3), (2616, 1200))
 
+        // Top-only safe-aperture band (MacBook Pro below-notch style): zero left/right/bottom black bars,
+        // slim top band clears both the Apple logo (x = 20 macOS pt, y = 7 macOS pt) and right clock.
+        let duoCorners = RetinaSize.corners(panelRadius: 59, nativeScale: 3, panelWidth: 951, retina: true)
+        if duoCorners.cornerRadius == 0 && duoCorners.topBand == 20 {
+            print("ok   Duo inner top band (Retina): band=\(Int(duoCorners.topBand)) pt, r=0 pt")
+        } else {
+            failures += 1
+            print("FAIL Duo inner top band (Retina): got band=\(duoCorners.topBand), r=\(duoCorners.cornerRadius)")
+        }
+        // Verify Apple logo clearance at y = topBand + 7 macOS pt (= 20 + 14/3 = 24.67 iOS pt) vs x = 20 macOS pt (= 13.33 iOS pt).
+        let glyphTopY = duoCorners.topBand + 14.0 / 3.0
+        let dy = 59.0 - glyphTopY
+        let bezelX = 59.0 - (59.0 * 59.0 - dy * dy).squareRoot()
+        if bezelX < 40.0 / 3.0 {
+            print("ok   Duo Apple logo clears R=59 top bezel (bezel x=\(String(format: "%.2f", bezelX)) < glyph x=13.33 pt)")
+        } else {
+            failures += 1
+            print("FAIL Duo Apple logo clipped: bezel x=\(bezelX) >= 13.33 pt")
+        }
+        check("Duo inner Retina with R=59 top band", RetinaSize.panel(nativePixels: duoInner, nativeScale: 3, cornerRadius: 59), (2848, 1944))
+        check("Duo inner Retina with R=59 + side strip", RetinaSize.panel(nativePixels: duoInner, nativeScale: 3, strip: 84, cornerRadius: 59), (2600, 1944))
+
+        // iPad Pro 13" (R=18 pt <= 18 macOS pt clearX): zero top band, full panel.
+        let ipadCorners = RetinaSize.corners(panelRadius: 18, nativeScale: 2, panelWidth: 1366, retina: true)
+        if ipadCorners == .none {
+            print("ok   iPad Pro corners: none (topBand=0 pt)")
+        } else {
+            failures += 1
+            print("FAIL iPad Pro corners: got band=\(ipadCorners.topBand), r=\(ipadCorners.cornerRadius)")
+        }
+        check("12.9 iPad Pro with R=18 corners", RetinaSize.panel(nativePixels: ipad13, nativeScale: 2, cornerRadius: 18), (2728, 2048))
+
+        // Flat / external display (R=0): zero corner radius and zero top band.
+        if RetinaSize.corners(panelRadius: 0, nativeScale: 2, panelWidth: 1920, retina: true) == .none {
+            print("ok   External display corners: none")
+        } else {
+            failures += 1
+            print("FAIL External display corners: expected .none")
+        }
+
         print(failures == 0 ? "retina size: all passed" : "retina size: \(failures) failed")
         exit(failures == 0 ? 0 : 1)
     }

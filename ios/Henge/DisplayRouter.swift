@@ -10,16 +10,6 @@ final class DisplayRouter: ObservableObject {
     /// when the Mac's own setting says.
     @Published private(set) var screen: Size?
     var aspect: CGFloat? { screen.map { CGFloat($0.width) / CGFloat(max($0.height, 1)) } }
-    /// The external display's own density, in pixels per mm, once a surface on it has read the panel's
-    /// shape (ExternalMacDisplay). Nil until then; an external display without a figure keeps the 1x default.
-    var externalDensity: Float?
-    /// Gives the router the external display's density: its panel's pixels over its physical size.
-    func setExternalDensity(_ pxmm: Float?) {
-        guard externalDensity != pxmm else { return }
-        externalDensity = pxmm
-        if targets.isExternal { asked = nil }
-        follow()
-    }
 
     /// Whether the Mac's screen follows the space it is shown in (a Mac set to fit, or Retina). Set while it runs.
     private var follows = false
@@ -40,10 +30,21 @@ final class DisplayRouter: ObservableObject {
     /// Where the Mac's picture is on the device, in points from its top left, and the device's whole size: what the
     /// autopilot's "check" draws the Mac's screen into, with the panel's corners.
     var picture: CGRect = .zero
+    var cornerRadius: CGFloat = 0
     var full: CGSize = .zero
     var isRetina: Bool { retina }
     /// The size asked of macOS last.
     var requested: Size? { asked }
+    /// The external display's own density, in pixels per mm, once a surface on it has read the panel's
+    /// shape (ExternalMacDisplay). Nil until then; an external display without a figure keeps the 1x default.
+    var externalDensity: Float?
+    /// Gives the router the external display's density: its panel's pixels over its physical size.
+    func setExternalDensity(_ pxmm: Float?) {
+        guard externalDensity != pxmm else { return }
+        externalDensity = pxmm
+        if targets.isExternal { asked = nil }
+        follow()
+    }
 
     private var targets = DisplayTargetSelection()
     private var layers: [UUID: CAMetalLayer] = [:]

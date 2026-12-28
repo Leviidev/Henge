@@ -158,7 +158,7 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     var hardwareMacAddress: String?
 
     var isRetina: Bool {
-        if Device.isPhoneDuo { return retina ?? true }
+        if Device.largeScreen { return retina ?? true }
         return Device.isPad && (retina ?? false)
     }
     var screen: (width: Int, height: Int) {

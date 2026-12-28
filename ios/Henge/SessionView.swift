@@ -63,8 +63,14 @@ struct SessionView: View {
                               height: geo.size.height + insets.top + insets.bottom)
             let landscape = full.width > full.height
             let strip: CGFloat = !Device.isPad && !(mac.fillScreen ?? true) ? Device.sideStrip : 0
-            let layout = Layout(full: full, insets: insets, landscape: landscape, zoomed: zoomed, typing: typing, centre: zoomCentre, aspect: aspect, strip: strip)
-            let space = Layout.space(full: full, insets: insets, landscape: landscape, zoomed: zoomed, typing: typing)
+            let panelRadius: CGFloat = display.isExternal ? 0 : Device.displayCornerRadius
+            let cornerFit = RetinaSize.corners(panelRadius: panelRadius, nativeScale: Device.screen.nativeScale,
+                                               panelWidth: max(full.width, full.height), retina: mac.isRetina)
+            let layout = Layout(full: full, insets: insets, landscape: landscape, zoomed: zoomed, typing: typing,
+                                centre: zoomCentre, aspect: aspect, strip: strip,
+                                panelRadius: panelRadius, cornerFit: cornerFit)
+            let space = Layout.space(full: full, insets: insets, landscape: landscape, zoomed: zoomed, typing: typing,
+                                     strip: strip, panelRadius: panelRadius, cornerFit: cornerFit)
             ZStack(alignment: .topLeading) {
                 (landscape || zoomed ? Color.black : Desk.page)
                 // One view in every layout: it holds the layer the engine draws into.
@@ -85,7 +91,7 @@ struct SessionView: View {
                         }
                     }
                     .frame(width: layout.screen.width, height: layout.screen.height)
-                    .clipShape(RoundedRectangle(cornerRadius: layout.fillsPhone ? 0 : 15, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: layout.cornerRadius, style: .continuous))
                     .overlay {
                         if !layout.fillsPhone {
                             RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(Color.white.opacity(0.16), lineWidth: 0.5)
@@ -172,13 +178,15 @@ struct SessionView: View {
                 shown = layout.shown
                 wantSize(space)
                 display.picture = layout.screen
+                display.cornerRadius = layout.cornerRadius
                 display.full = full
                 HengeLog.log("session", "layout: \(Int(full.width))x\(Int(full.height)) points, insets top \(Int(insets.top)) left \(Int(insets.leading)) "
                              + "bottom \(Int(insets.bottom)) right \(Int(insets.trailing)), Mac at \(Int(layout.screen.minX)),\(Int(layout.screen.minY)) "
-                             + "\(Int(layout.screen.width))x\(Int(layout.screen.height)), fill \(mac.fillScreen ?? true)")
+                             + "\(Int(layout.screen.width))x\(Int(layout.screen.height)), r=\(String(format: "%.1f", layout.cornerRadius)), fill \(mac.fillScreen ?? true)")
             }
             .onChange(of: layout.shown) { shown = $0 }
             .onChange(of: layout.screen) { display.picture = $0 }
+            .onChange(of: layout.cornerRadius) { display.cornerRadius = $0 }
             .onChange(of: full) { display.full = $0 }
             .onChange(of: space) { wantSize($0) }
         }
@@ -256,6 +264,8 @@ struct SessionView: View {
         let screen: CGRect
         let touch: CGRect     // what is a trackpad besides the pad itself
         let fillsPhone: Bool
+        let cornerRadius: CGFloat
+        let topBand: CGFloat  // slim top-only black band clearing physical corners (e.g. iPhone Duo)
         let toolsY: CGFloat
         let pad: CGRect
         let insets: EdgeInsets
@@ -268,13 +278,20 @@ struct SessionView: View {
 
         /// The space the Mac's screen could fill, whatever its shape: on its side, not zoomed in and not typing.
         /// Elsewhere nil, and the Mac keeps the shape it has (upright, it sits small above the trackpad).
-        static func space(full: CGSize, insets: EdgeInsets, landscape: Bool, zoomed: Bool, typing: Bool) -> CGSize? {
+        static func space(full: CGSize, insets: EdgeInsets, landscape: Bool, zoomed: Bool, typing: Bool, strip: CGFloat,
+                          panelRadius: CGFloat, cornerFit: RetinaSize.CornerFit) -> CGSize? {
             guard landscape, !zoomed, !typing else { return nil }
-            let side = Device.isPad && full.height >= 600 ? 2 * max(insets.leading, insets.trailing) : 0
-            return CGSize(width: full.width - side, height: full.height)
+            let big = full.height >= 600
+            let side = Device.isPad && big ? max(insets.leading, insets.trailing) : 0
+            let s = big ? strip : 0
+            // Narrow 16:9+ phones already letterbox horizontally past their corners; squarer panels (iPhone Duo)
+            // reach into the physical top corners and use a slim top-only band (zero left/right/bottom bars).
+            let band: CGFloat = (full.width / max(full.height, 1) < 16.0 / 9.0) ? cornerFit.topBand : 0
+            return CGSize(width: full.width - side - max(side, s), height: full.height - band)
         }
 
-        init(full: CGSize, insets: EdgeInsets, landscape: Bool, zoomed: Bool, typing: Bool, centre: CGPoint, aspect: CGFloat, strip: CGFloat) {
+        init(full: CGSize, insets: EdgeInsets, landscape: Bool, zoomed: Bool, typing: Bool, centre: CGPoint, aspect: CGFloat,
+             strip: CGFloat, panelRadius: CGFloat, cornerFit: RetinaSize.CornerFit) {
             self.insets = insets
             let big = full.height >= 600 // an iPad on its side, or a window on one
             if zoomed {
@@ -286,23 +303,32 @@ struct SessionView: View {
                 screen = CGRect(x: x, y: y, width: width, height: height)
                 touch = CGRect(origin: .zero, size: full)
                 fillsPhone = true
+                cornerRadius = 0
+                topBand = 0
                 toolsY = 0
                 pad = .zero
             } else if landscape, big {
                 // Room to keep the controls off the Mac's menu bar, and the Mac above the on-screen keyboard.
                 let bar: CGFloat = 62
-                let room = typing ? full.height - insets.bottom - insets.top - bar - 8 : full.height
-                // An iPad keeps clear of its side insets; a big iPhone (iPhone Duo) fills edge to edge.
-                let side = Device.isPad ? 2 * max(insets.leading, insets.trailing) : 0
+                // An iPad keeps clear of its side insets; a big iPhone (iPhone Duo) keeps a slim top-only band
+                // so the menu bar clears the physical top corners with zero black bars on left, right, or bottom.
+                let side = Device.isPad ? max(insets.leading, insets.trailing) : 0
                 // The strip at the right, for the status bar's column and the controls (not while typing: the
                 // keyboard covers most of it, and the controls go back above the Mac).
                 let strip = typing ? 0 : strip
-                let height = max(min(room, (full.width - side - strip) / aspect), 200)
+                let band = typing ? 0 : cornerFit.topBand
+                let left = side
+                let right = max(side, strip)
+                let room = typing ? full.height - insets.bottom - insets.top - bar - 8 : full.height - band
+                let availW = full.width - left - right
+                let height = max(min(room, availW / aspect), 200)
                 let width = height * aspect
-                let y = typing ? insets.top + bar : (full.height - height) / 2
-                screen = CGRect(x: (full.width - strip - width) / 2, y: y, width: width, height: height)
+                let y = typing ? insets.top + bar : band + (room - height) / 2
+                screen = CGRect(x: left + (availW - width) / 2, y: y, width: width, height: height)
                 touch = CGRect(origin: .zero, size: full)
                 fillsPhone = true
+                cornerRadius = cornerFit.cornerRadius
+                topBand = band
                 toolsY = 0
                 pad = .zero
                 if strip > 0 {
@@ -311,13 +337,19 @@ struct SessionView: View {
                     barY = insets.top + (y - insets.top) / 2
                 }
             } else if landscape {
-                // Edge to edge. Phones wider than the Mac fill the height with room to spare beside the
-                // Dynamic Island; a squarer phone (iPhone Duo) fills all of it, island and corners included.
-                let height = min(full.height, full.width / aspect)
+                // Phones wider than the Mac fill the height with room to spare beside the Dynamic Island and physical
+                // corners; squarer screens (iPhone Duo outer screen) use the slim top-only corner band.
+                let naturalMarginX = (full.width - full.height * aspect) / 2
+                let needsBand = naturalMarginX < panelRadius
+                let band = needsBand ? cornerFit.topBand : 0
+                let availH = full.height - band
+                let height = min(availH, full.width / aspect)
                 let width = height * aspect
-                screen = CGRect(x: (full.width - width) / 2, y: (full.height - height) / 2, width: width, height: height)
+                screen = CGRect(x: (full.width - width) / 2, y: band + (availH - height) / 2, width: width, height: height)
                 touch = CGRect(origin: .zero, size: full)
                 fillsPhone = true
+                cornerRadius = cornerFit.cornerRadius
+                topBand = band
                 toolsY = 0
                 pad = .zero
             } else {
@@ -326,6 +358,8 @@ struct SessionView: View {
                 screen = CGRect(x: 8, y: insets.top + 6, width: width, height: height)
                 touch = screen
                 fillsPhone = false
+                cornerRadius = 15
+                topBand = 0
                 toolsY = screen.maxY + 10
                 let top = typing ? screen.maxY + 8 : toolsY + 54 + 10
                 let bottom = full.height - insets.bottom - (typing ? 8 : 0)
@@ -504,7 +538,7 @@ struct SessionView: View {
         } else if let barY = layout.barY {
             pill.position(x: layout.touch.midX, y: barY)
         } else if overMac && pillTucked {
-            pillHandle.position(x: layout.touch.midX, y: layout.insets.top + 11)
+            pillHandle.position(x: layout.touch.midX, y: layout.topBand >= 14 ? layout.topBand / 2 : layout.insets.top + 11)
         } else if landscape || typing {
             pill.position(x: layout.touch.midX, y: top + 25)
                 .onAppear { if overMac { tuckPillLater() } }

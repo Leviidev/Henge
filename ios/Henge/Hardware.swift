@@ -43,12 +43,16 @@ enum Device {
     static let sideStripCentre: CGFloat = 47.5
     static let sideStripTop: CGFloat = 114
 
-    /// The fit for one Mac: all of the screen, or what its side strip leaves.
+    /// The fit for one Mac: all of the screen, or what its side strip and corner-clearance inset leave.
     static func fitting(for mac: VirtualMac) -> (width: Int, height: Int) {
         var size = screenSize
-        if largeScreen, !(mac.fillScreen ?? true) {
-            if size.width >= size.height { size.width -= sideStrip } else { size.height -= sideStrip }
-        }
+        let long = max(size.width, size.height), short = min(size.width, size.height)
+        let strip: CGFloat = largeScreen && !(mac.fillScreen ?? true) ? sideStrip : 0
+        let fit = RetinaSize.corners(panelRadius: displayCornerRadius, nativeScale: screen.nativeScale,
+                                     panelWidth: long, retina: mac.isRetina)
+        // Only apply top corner band on panels whose shape actually reaches into the physical corners (iPads/Duo).
+        let topBand: CGFloat = (long / max(short, 1) < 16.0 / 9.0) ? fit.topBand : 0
+        size = CGSize(width: long - strip, height: short - topBand)
         return fitting(size)
     }
 
@@ -80,7 +84,8 @@ enum Device {
     /// gets the panel less the strip.
     static func retinaScreen(fill: Bool = true) -> (width: Int, height: Int) {
         RetinaSize.panel(nativePixels: screen.nativeBounds.size, nativeScale: screen.nativeScale,
-                         strip: !isPad && largeScreen && !fill ? sideStrip : 0)
+                         strip: !isPad && largeScreen && !fill ? sideStrip : 0,
+                         cornerRadius: displayCornerRadius)
     }
     static func retinaMM(fill: Bool = true) -> (width: Int, height: Int) {
         let s = retinaScreen(fill: fill)
