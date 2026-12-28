@@ -203,6 +203,12 @@ PROGRAM stolen
     add x14, x14, #1
 6:  udiv x15, x28, x14
     eor x18, x18, x28, lsl #3
+    // 4-way stolen register op (exercises 3-slot RegCache + 4th-operand spill fallback) and cross-op reuse
+    add x6, x18, #11
+    add x7, x28, #23
+    madd x18, x28, x6, x7
+    eor x15, x18, x6
+    add x28, x15, x7
 END stolen
 
 PROGRAM pcrel

@@ -446,7 +446,15 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
         uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
         uint32_t sl = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
         const HvTlbEntry *t1 = hv_tlb_ent(cpu, sl, 1), *t2 = hv_tlb_ent(cpu, sl, 2);
-        int some = kernel ? t1->exec_tag == hv_exec_key(page, t1->addend) || t2->exec_tag == hv_exec_key(page, t2->addend) : asid < 0 || asid == current_asid(cpu) || current_asid(cpu) < 0;
+        int some;
+        if (kernel) {
+            some = t1->exec_tag == hv_exec_key(page, t1->addend) || t2->exec_tag == hv_exec_key(page, t2->addend);
+        } else if (asid < 0 || asid == current_asid(cpu) || current_asid(cpu) < 0) {
+            uint32_t ub = (uint32_t)(page >> HV_TLB_PAGE_BITS) & 32767u;
+            some = !m || ((__atomic_load_n(&m->uexec_bloom[ub >> 6], __ATOMIC_RELAXED) >> (ub & 63u)) & 1u) != 0;
+        } else {
+            some = 0;
+        }
         if (some) {
             if (!remote) ret_new(cpu, kernel);
             else if (!ret_new_remote(cpu, kernel)) return 0;

@@ -10,10 +10,13 @@ DECLARE_PROGRAM(bench_calls);
 DECLARE_PROGRAM(bench_mem);
 DECLARE_PROGRAM(bench_dispatch);
 DECLARE_PROGRAM(bench_loop);
+DECLARE_PROGRAM(bench_stolen);
+DECLARE_PROGRAM(bench_ptrchase);
 extern const char bench_programs_begin[], bench_programs_finish[];
 
 static const TestProgram programs[] = {
     TEST_PROGRAM(bench_calls), TEST_PROGRAM(bench_mem), TEST_PROGRAM(bench_dispatch), TEST_PROGRAM(bench_loop),
+    TEST_PROGRAM(bench_stolen), TEST_PROGRAM(bench_ptrchase),
 };
 
 /* EL0, so the indirect-branch cache takes these low (user) addresses. */
@@ -59,7 +62,7 @@ int main(void) {
             if (t1 - t0 < tn) tn = t1 - t0;
             if (k && t2 - t1 < tj) tj = t2 - t1; /* the first JIT run includes translation */
         }
-        int bad = i != 1 && (native.x[0] != jit.x[0] || native.x[5] != jit.x[5]); /* bench_mem's results depend on the buffer's earlier contents */
+        int bad = i != 1 && i != 5 && (native.x[0] != jit.x[0] || native.x[5] != jit.x[5]); /* bench_mem/ptrchase depend on buffer addresses/contents */
         printf("%-15s native %7.3f ms  jit %7.3f ms  %5.2fx  (%llu dispatcher entries, %llu slow loads/stores)%s\n", p->name, tn, tj, tj / tn,
                (unsigned long long)entries, (unsigned long long)slow, bad ? "  WRONG RESULT" : "");
         failed += bad;
