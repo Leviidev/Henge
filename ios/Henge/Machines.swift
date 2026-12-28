@@ -1,47 +1,6 @@
 import Foundation
 import UIKit
 
-/// A Mac made on the Mac (HengeVM or Henge) and brought over: its boot ROM,
-/// disk and auxiliary storage, and the identity it was installed with.
-struct VirtualMac: Identifiable, Codable, Hashable {
-    var id = UUID()
-    var name: String
-    var ecid: UInt64
-    var seed: UInt64
-    var ramMB: Int
-    var diskBytes: Int64
-    var added = Date()
-    var osName: String?
-    var lastUsed: Date?
-    /// The size macOS is told its screen is. Macs made before this was a choice have none: 16:9.
-    var screenWidth: Int?
-    var screenHeight: Int?
-    /// m4 fork: the iPad's own panel at Retina density. On by default on iPad, for Macs that never chose.
-    var retina: Bool?
-    /// About This Mac reports the device Henge runs on (its name and chip) instead of the
-    /// virtual Mac. nil/false: the vmapple identity. Applied at the next boot.
-    var reportHostIdentity: Bool?
-    /// With reportHostIdentity: also report the device's model identifier (hw.model).
-    /// Experimental — it may bring the device's icon, and may confuse macOS.
-    var reportHostModelID: Bool?
-    /// On an iPhone's large screen (iPhone Duo unfolded): fill it, or leave a strip at the right for the status
-    /// bar and Henge's controls. Macs that never chose fill it.
-    var fillScreen: Bool?
-    /// On an iPhone's large screen a Mac that never chose is Retina: fitted pixels at 1x come out about half size.
-    var isRetina: Bool {
-        Device.isPad ? (retina ?? false) : Device.largeScreen && (retina ?? true)
-    }
-    var screen: (width: Int, height: Int) {
-        isRetina ? Device.retinaScreen(fill: fillScreen ?? true) : (screenWidth ?? 1920, screenHeight ?? 1080)
-    }
-    var aspect: CGFloat { CGFloat(screen.width) / CGFloat(screen.height) }
-
-    var directory: URL { Machines.directory(for: id) }
-    var rom: URL { directory.appendingPathComponent("AVPBooter.vmapple2.bin") }
-    var disk: URL { directory.appendingPathComponent("disk.img") }
-    var aux: URL { directory.appendingPathComponent("auxiliary.bin") }
-}
-
 /// How much RAM a Mac gets. The engine first asks the kernel to leave it out of Henge's footprint,
 /// which is allowed once a debugger has attached (how JIT is turned on). If that is refused it uses
 /// a file beside the disk: iOS's memory limit does not count a mapped file's pages either.
@@ -53,6 +12,8 @@ enum GuestMemory {
         let free = (try? mac.directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
             .volumeAvailableCapacityForImportantUsage ?? 0
         let room = free > 0 ? UInt64(max(free - (2 << 30), 0)) >> 20 : UInt64.max
+        // The address space held for Mac apps since JIT came on would otherwise leave only ~2.5 GB in one piece.
+        henge_ios_release_high_hold()
         let reach = henge_largest_mapping_mb()
         let ram = min(UInt64(mac.ramMB), room, reach > 512 ? reach - 512 : 0) / 512 * 512
         HengeLog.log("session", "guest RAM \(ram) MB (asked \(mac.ramMB), disk room \(room), largest mapping \(reach))")
@@ -285,23 +246,6 @@ final class Machines: ObservableObject {
         all.removeAll { $0.id == mac.id }
         all.append(mac)
         save()
-    }
-
-    /// A Mac set to fit takes the shape of the screen it starts on: an iPhone with two screens (iPhone Duo) has
-    /// two shapes, and a Mac fitted to one shows bars on the other. On an iPhone anything but 16:9 is the fit
-    /// (MacSettingsView). A Mac with a saved session keeps its size, which the save is for; an iPad has one panel.
-    func fittedForStart(_ mac: VirtualMac) -> VirtualMac {
-        guard !Device.isPad, !mac.isRetina, !InstantResume.hasSave(for: mac) else { return mac }
-        let fit = Device.fitting(for: mac)
-        let now = mac.screen
-        // Only where a fit is not 16:9, which is an iPhone Duo's two screens: any other iPhone keeps what a Mac has.
-        guard !(fit.width == 1920 && fit.height == 1080),
-              !(now.width == 1920 && now.height == 1080), !(now.width == fit.width && now.height == fit.height) else { return mac }
-        var fitted = mac
-        (fitted.screenWidth, fitted.screenHeight) = fit
-        HengeLog.log("session", "screen \(mac.screen.width)x\(mac.screen.height) refitted to this display: \(fit.width)x\(fit.height)")
-        update(fitted)
-        return fitted
     }
 
     func update(_ mac: VirtualMac) {
