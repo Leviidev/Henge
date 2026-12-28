@@ -338,9 +338,21 @@ PROGRAM groups
     ldrsh w4, [sp, #0x2a]
     ldur x5, [sp, #0x23]
     stp q0, q1, [sp, #0x30]
+    fadd v0.4s, v0.4s, v1.4s
+    stp x6, x7, [sp, #0x10]
+    stp x15, x28, [sp, #0x20]
+    mov x15, x1
+    ldp x6, x7, [sp, #0x10]
+    ldp x15, x28, [sp, #0x20]
     ldp q2, q3, [sp, #0x30]
     ldr q4, [sp, #0x40]
     ldp x22, x21, [sp], #0x60
+    // Pinned group with large pair offset from grp->lo (!fits: gimm = 0x2f0 > 504) + stolen registers.
+    add x19, x0, #0x200
+    stp x6, x7, [x19, #-0x100]
+    stp x15, x28, [x19, #0x1f0]
+    ldp x6, x7, [x19, #-0x100]
+    ldp x15, x28, [x19, #0x1f0]
     // A plain base, members before and after the first.
     add x6, x0, #0x800
     ldr x7, [x6, #8]
