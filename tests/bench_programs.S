@@ -81,5 +81,54 @@ PROGRAM bench_loop
     b.ne 1b
 END bench_loop
 
+// Stolen-register hot loop: x6, x7, x15, x28 ALU + struct accesses (JSC/clang -O2 pattern).
+PROGRAM bench_stolen
+    sub x28, sp, #4096
+    movz x1, #0x4, lsl #16
+    mov x6, #13
+    mov x7, #29
+    mov x15, #7
+    str x6, [x28, #0]
+    str x7, [x28, #8]
+    str x15, [x28, #16]
+1:  ldr x6, [x28, #0]
+    ldr x7, [x28, #8]
+    add x6, x6, x7
+    eor x7, x7, x6, ror #7
+    add x15, x15, x6
+    add x28, x28, #0
+    str x6, [x28, #0]
+    str x7, [x28, #8]
+    subs x1, x1, #1
+    b.ne 1b
+    add x0, x6, x7
+    add x5, x15, x28
+END bench_stolen
+
+// Ungrouped pointer chase across 4 KB (tests software TLB fast path).
+PROGRAM bench_ptrchase
+    sub x1, sp, #8192
+    mov x2, #0
+    mov x3, #512
+1:  add x4, x2, #7
+    and x4, x4, #511
+    add x9, x1, x4, lsl #3
+    str x9, [x1, x2, lsl #3]
+    add x2, x2, #1
+    cmp x2, x3
+    b.lo 1b
+    mov x9, x1
+    movz x2, #0x4, lsl #16
+    mov x0, #0
+2:  ldr x9, [x9]
+    ldr x9, [x9]
+    ldr x9, [x9]
+    ldr x9, [x9]
+    add x0, x0, x9
+    subs x2, x2, #1
+    b.ne 2b
+    mov x5, x9
+END bench_ptrchase
+
     .p2align 14 /* whole pages, or the TLB will not map the last one */
 _bench_programs_finish:

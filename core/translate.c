@@ -102,10 +102,13 @@ typedef struct {
     int8_t gid[HV_MAX_BLOCK_INSNS];     /* the group an instruction is in, or -1 */
     uint8_t grole[HV_MAX_BLOCK_INSNS];  /* 1: its first access, 2: a later one */
     int32_t goff[HV_MAX_BLOCK_INSNS];   /* the access's address minus the base at the group's first */
+    uint8_t is_gend[HV_MAX_BLOCK_INSNS]; /* 1 if a live group's fallback copy rejoins at after[i] */
     uint32_t after[HV_MAX_BLOCK_INSNS]; /* where each instruction's translation ends */
     uint32_t cur_i;
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
     int u_live, u_prev;                 /* slot + 1 when x15 holds that group's addend after the last instruction */
+    int8_t rc_guest[3];                 /* guest stolen reg (6, 7, 15, 18, 28) cached in host {6, 7, 15}, or -1 */
+    uint8_t rc_dirty, rc_lru;           /* dirty bit per slot (0..2) and round-robin eviction cursor */
     int overflow;
 } Emit;
 
@@ -575,6 +578,100 @@ static uint32_t slot_of(int reg) {
     return reg == 31 ? HV_CPU_SP : HV_CPU_X(reg);
 }
 
+/* Lazy per-block 3-slot register cache mapping any stolen guest register ({x6, x7, x15, x18, x28})
+   into host scratch registers {x6, x7, x15}. Keeps values resident across ALU, adr/adrp, branches,
+   and non-stolen inline sysregs, flushing dirty slots lazily (paired STP when x6/x7 sit in home slots). */
+static const uint8_t rc_host[3] = {6, 7, 15};
+
+static inline uint8_t rc_host_bit(int hreg) {
+    return hreg == 6 ? 1u : hreg == 7 ? 2u : hreg == 15 ? 4u : 0u;
+}
+
+static inline int rc_home_slot(int greg) {
+    return greg == 6 ? 0 : greg == 7 ? 1 : greg == 15 ? 2 : -1;
+}
+
+static inline int use_rc(const Emit *e) {
+    (void)e;
+    return hv_knob[HV_K_REGCACHE] && !hv_knob[HV_K_TEST3];
+}
+
+static inline void rc_reset(Emit *e) {
+    e->rc_guest[0] = e->rc_guest[1] = e->rc_guest[2] = -1;
+    e->rc_dirty = 0;
+    e->rc_lru = 0;
+}
+
+static inline int rc_find(const Emit *e, int greg) {
+    for (int i = 0; i < 3; i++)
+        if (e->rc_guest[i] == greg) return i;
+    return -1;
+}
+
+static void rc_flush_slot(Emit *e, int i, int drop) {
+    if ((e->rc_dirty & (1u << i)) && e->rc_guest[i] >= 0)
+        put(e, STR_X(rc_host[i], 28, slot_of(e->rc_guest[i])));
+    e->rc_dirty &= (uint8_t)~(1u << i);
+    if (drop) e->rc_guest[i] = -1;
+}
+
+static void rc_flush(Emit *e, uint8_t mask, int drop) {
+    uint8_t d = e->rc_dirty & mask;
+    if ((d & 3u) == 3u && e->rc_guest[0] == 6 && e->rc_guest[1] == 7) {
+        put(e, STP_X(6, 7, 28, HV_CPU_X(6)));
+        e->rc_dirty &= (uint8_t)~3u;
+        if (drop) e->rc_guest[0] = e->rc_guest[1] = -1;
+        if (mask & 4u) rc_flush_slot(e, 2, drop);
+        return;
+    }
+    for (int i = 0; i < 3; i++)
+        if (mask & (1u << i)) rc_flush_slot(e, i, drop);
+}
+
+static void rc_clobber_host(Emit *e, uint8_t mask) {
+    rc_flush(e, mask, 1);
+}
+
+static void rc_clobber_guest(Emit *e, int greg) {
+    int s = rc_find(e, greg);
+    if (s >= 0) rc_flush_slot(e, s, 1);
+}
+
+static void rc_flush_all(Emit *e) {
+    rc_clobber_host(e, 7u);
+}
+
+/* Allocate (or find existing) cache slot for stolen guest reg `greg`, avoiding host slot bits in `avoid`.
+   Sets `*existed` to 1 if `greg` was already resident. Returns slot index 0..2, or -1 if no slot is free. */
+static int rc_alloc(Emit *e, int greg, uint8_t avoid, int *existed) {
+    int s = rc_find(e, greg);
+    if (s >= 0 && !(avoid & (1u << s))) {
+        *existed = 1;
+        return s;
+    }
+    *existed = 0;
+    if (s >= 0) rc_flush_slot(e, s, 1);
+    int home = rc_home_slot(greg);
+    int pick_s = -1;
+    if (home >= 0 && !(avoid & (1u << home)) && e->rc_guest[home] < 0) pick_s = home;
+    for (int i = 0; pick_s < 0 && i < 3; i++)
+        if (!(avoid & (1u << i)) && e->rc_guest[i] < 0) pick_s = i;
+    if (pick_s < 0 && home >= 0 && !(avoid & (1u << home))) pick_s = home;
+    for (int i = 0; pick_s < 0 && i < 3; i++)
+        if (!(avoid & (1u << i)) && !(e->rc_dirty & (1u << i))) pick_s = i;
+    for (int t = 0; pick_s < 0 && t < 3; t++) {
+        int i = (e->rc_lru + t) % 3;
+        if (!(avoid & (1u << i))) {
+            pick_s = i;
+            e->rc_lru = (uint8_t)((i + 1) % 3);
+        }
+    }
+    if (pick_s < 0) return -1;
+    if (e->rc_guest[pick_s] >= 0) rc_flush_slot(e, pick_s, 1);
+    e->rc_guest[pick_s] = (int8_t)greg;
+    return pick_s;
+}
+
 /* ---- instruction groups ---- */
 
 static void translate_copy(Emit *e, uint32_t insn) {
@@ -599,19 +696,45 @@ static void translate_copy(Emit *e, uint32_t insn) {
         put(e, insn);
         return;
     }
-    /* One scratch per distinct stolen register; x6, x7 and x15 use their own host register. */
-    int guest_of[4] = {-1, -1, -1, -1}, scratch_of[4];
+    int guest_of[4] = {-1, -1, -1, -1}, scratch_of[4], slot_idx[4] = {-1, -1, -1, -1}, existed[4] = {0};
     uint8_t regs[4];
     int n = 0;
     for (int f = 0; f < 4; f++) {
         if (stolen[f] < 0) continue;
         int k = 0;
         while (k < n && guest_of[k] != stolen[f]) k++;
-        if (k == n) {
-            guest_of[n] = stolen[f];
-            scratch_of[n] = is_free(stolen[f]) ? stolen[f] : pick(&used);
-            regs[n] = scratch_of[n];
-            n++;
+        if (k == n) guest_of[n++] = stolen[f];
+    }
+    if (use_rc(e)) {
+        uint8_t locked = 0;
+        for (int k = 0; k < n; k++) {
+            int s = rc_find(e, guest_of[k]);
+            if (s >= 0) locked |= (uint8_t)(1u << s);
+        }
+        used |= (1u << 6) | (1u << 7) | (1u << 15); /* fallback 4th stolen reg borrows a non-free reg */
+        for (int k = 0; k < n; k++) {
+            int s = rc_find(e, guest_of[k]);
+            if (s >= 0) {
+                slot_idx[k] = s;
+                existed[k] = 1;
+                scratch_of[k] = rc_host[s];
+            } else {
+                s = rc_alloc(e, guest_of[k], locked, &existed[k]);
+                if (s >= 0) {
+                    slot_idx[k] = s;
+                    scratch_of[k] = rc_host[s];
+                    locked |= (uint8_t)(1u << s);
+                } else {
+                    scratch_of[k] = pick(&used);
+                }
+            }
+            regs[k] = (uint8_t)scratch_of[k];
+        }
+    } else {
+        for (int k = 0; k < n; k++) {
+            scratch_of[k] = is_free(guest_of[k]) ? guest_of[k] : pick(&used);
+            if (!is_free(guest_of[k])) rc_clobber_host(e, rc_host_bit(scratch_of[k]));
+            regs[k] = (uint8_t)scratch_of[k];
         }
     }
     spill(e, regs, n);
@@ -622,7 +745,7 @@ static void translate_copy(Emit *e, uint32_t insn) {
         int read = 0;
         for (int f = 0; f < 4; f++)
             if (stolen[f] == guest_of[k] && (f || rd_read)) read = 1;
-        if (read) put(e, LDR_X(scratch_of[k], 28, slot_of(guest_of[k])));
+        if (read && !existed[k]) put(e, LDR_X(scratch_of[k], 28, slot_of(guest_of[k])));
     }
     uint32_t out = insn;
     for (int f = 0; f < 4; f++) {
@@ -635,7 +758,8 @@ static void translate_copy(Emit *e, uint32_t insn) {
     if (stolen[0] >= 0) { /* Rd was renamed: every copied form with an Rd field writes it */
         int k = 0;
         while (guest_of[k] != stolen[0]) k++;
-        put(e, STR_X(scratch_of[k], 28, slot_of(stolen[0])));
+        if (slot_idx[k] >= 0) e->rc_dirty |= (uint8_t)(1u << slot_idx[k]);
+        else put(e, STR_X(scratch_of[k], 28, slot_of(stolen[0])));
     }
     unspill(e, regs, n);
 }
@@ -647,7 +771,10 @@ static void put_const_to(Emit *e, int rd, uint64_t value) {
         put_lit(e, rd, value);
         return;
     }
-    uint8_t s = 15; /* free scratch: the spill below is empty */
+    rc_clobber_guest(e, rd);
+    int slot = e->rc_guest[0] < 0 ? 0 : e->rc_guest[1] < 0 ? 1 : 2;
+    uint8_t s = rc_host[slot];
+    rc_clobber_host(e, (uint8_t)(1u << slot));
     spill(e, &s, 1);
     put_lit(e, s, value);
     put(e, STR_X(s, 28, slot_of(rd)));
@@ -657,13 +784,24 @@ static void put_const_to(Emit *e, int rd, uint64_t value) {
 static void translate_pcrel(Emit *e, uint32_t insn, uint64_t pc) {
     int64_t imm = sext(((insn >> 5) & 0x7ffff) << 2 | ((insn >> 29) & 3), 21);
     uint64_t value = (insn >> 31) ? (pc & ~0xfffull) + ((uint64_t)imm << 12) : pc + imm;
-    put_const_to(e, insn & 0x1f, value);
+    int rd = insn & 0x1f;
+    if (rd != 31 && use_rc(e) && is_stolen(rd)) {
+        int existed = 0;
+        int s = rc_alloc(e, rd, 0u, &existed);
+        if (s >= 0) {
+            put_lit(e, rc_host[s], value);
+            e->rc_dirty |= (uint8_t)(1u << s);
+            return;
+        }
+    }
+    put_const_to(e, rd, value);
 }
 
 /* Bits 54..48 take bit 55's value. Guest pointers are never signed, so for a
    canonical pointer this changes nothing; it only clears a stray PAC field. */
 static void put_strip(Emit *e, int r) {
     if (r == 31) return;
+    rc_flush_all(e);
     uint32_t used = 1u << r;
     if (!is_stolen(r)) {
         uint8_t t = pick(&used);
@@ -694,8 +832,12 @@ static void translate_pac(Emit *e, uint32_t insn) {
     int rd = insn & 0x1f;
     if ((insn & 0xffe0fc00) == 0x9ac03000) { /* PACGA: a fixed code keeps sign/verify pairs consistent */
         if (rd == 31) return;
-        if (is_stolen(rd)) put(e, STR_X(31, 28, slot_of(rd)));
-        else put(e, 0xd2800000u | rd); /* movz xd, #0 */
+        if (is_stolen(rd)) {
+            rc_clobber_guest(e, rd);
+            put(e, STR_X(31, 28, slot_of(rd)));
+        } else {
+            put(e, 0xd2800000u | rd); /* movz xd, #0 */
+        }
         return;
     }
     uint32_t opcode = (insn >> 10) & 0x3f;
@@ -809,7 +951,9 @@ static void put_hoisted_check(Emit *e, uint32_t bare, uint64_t target, uint64_t 
 
 /* Ends the block (returns 1), or 0 for a conditional branch the block goes on past. */
 static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
+    rc_flush(e, 7u, 0);
     if ((insn & 0x7c000000) == 0x14000000) { /* B, BL */
+        rc_reset(e);
         uint64_t target = pc + (sext(insn & 0x3ffffff, 26) << 2);
         if (insn >> 31) {
             if (use_ras(e)) put_call(e, pc + 4);
@@ -822,14 +966,19 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         uint64_t target = pc + (sext((insn >> 5) & 0x7ffff, 19) << 2);
         uint32_t cond = insn & 0xf;
         if (cond >= 14) {
+            rc_reset(e);
             put_branch_exit(e, target, 1);
             return 1;
         }
         int hoist = hoist_check(e, target, pc);
-        if (hoist) put_hoisted_check(e, 0x54000000u | cond, target, pc);
+        if (hoist) {
+            e->rc_guest[2] = -1;
+            put_hoisted_check(e, 0x54000000u | cond, target, pc);
+        }
         put(e, 0x54000000u | cond);
         put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
         if (superblocks() && go_on(e, pc)) return 0;
+        rc_reset(e);
         put_branch_exit(e, pc + 4, 1);
         return 1;
     }
@@ -840,20 +989,31 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     int rt = insn & 0x1f;
     if (!is_stolen(rt)) {
         int hoist = hoist_check(e, target, pc);
-        if (hoist) put_hoisted_check(e, bare, target, pc);
+        if (hoist) {
+            e->rc_guest[2] = -1;
+            put_hoisted_check(e, bare, target, pc);
+        }
         put(e, bare);
         put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
         if (superblocks() && go_on(e, pc)) return 0;
+        rc_reset(e);
         put_branch_exit(e, pc + 4, 1);
         return 1;
     }
     uint8_t s = 15; /* free scratch: the spill below is empty */
-    spill(e, &s, 1);
-    put(e, LDR_X(s, 28, slot_of(rt)));
+    int cached = use_rc(e) ? rc_find(e, rt) : -1;
+    if (cached >= 0) {
+        s = rc_host[cached];
+    } else {
+        e->rc_guest[2] = -1;
+        spill(e, &s, 1);
+        put(e, LDR_X(s, 28, slot_of(rt)));
+    }
     put(e, (bare & ~0x1fu) | s);
     put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .nrestore = 1, .restore = {s}, .plain = 1});
     unspill(e, &s, 1);
     if (superblocks() && go_on(e, pc)) return 0;
+    rc_reset(e);
     put_branch_exit(e, pc + 4, 1);
     return 1;
 }
@@ -864,15 +1024,26 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
    a miss leaves for the dispatcher, which fills the cache. Tags are VA ^ salt,
    and the salt changes whenever mappings or code change. */
 static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
+    rc_flush(e, 7u, 0);
     uint32_t opc = (insn >> 21) & 3;
     int rn = (insn >> 5) & 0x1f;
     if (opc == 2 && ((insn >> 11) & 0x1f) == 1) rn = 30; /* RETAA, RETAB: the Rn field is all ones, the target is x30 */
     if (opc == 2 && rn == 30 && use_ras(e)) { /* RET, the usual way out of a function */
+        rc_reset(e);
         put_return(e);
         return;
     }
-    if (is_stolen(rn)) put(e, LDR_X(15, 28, slot_of(rn)));
-    else put(e, MOV_X(15, rn));                             /* 31 is XZR here */
+    if (is_stolen(rn)) {
+        int cached = use_rc(e) ? rc_find(e, rn) : -1;
+        if (cached >= 0) {
+            if (rc_host[cached] != 15) put(e, MOV_X(15, rc_host[cached]));
+        } else {
+            put(e, LDR_X(15, 28, slot_of(rn)));
+        }
+    } else {
+        put(e, MOV_X(15, rn));                             /* 31 is XZR here */
+    }
+    rc_reset(e);
     if (opc == 1) {                                         /* BLR: after reading Rn */
         if (use_ras(e)) put_call(e, pc + 4);
         else put_lit(e, 30, pc + 4);
@@ -948,6 +1119,7 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
 }
 
 static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
+    rc_flush_all(e);
     HvMemOp op;
     if (hv_mem_decode(insn, &op) != 0) {
         put_helper(e, pc, insn, HV_OP_UNDEF);
@@ -1290,6 +1462,7 @@ static void put_load_field(Emit *e, int rt, uint32_t off) {
         put(e, LDR_X(rt, 28, off));
         return;
     }
+    rc_flush_all(e);
     uint8_t s = 15; /* free scratch: the spill below is empty */
     spill(e, &s, 1);
     put(e, LDR_X(s, 28, off));
@@ -1302,6 +1475,7 @@ static void put_store_field(Emit *e, int rt, uint32_t off) {
         put(e, STR_X(rt, 28, off)); /* 31 stores XZR */
         return;
     }
+    rc_flush_all(e);
     uint8_t s = 15; /* free scratch: the spill below is empty */
     spill(e, &s, 1);
     put(e, LDR_X(s, 28, slot_of(rt)));
@@ -1316,6 +1490,7 @@ static void put_native_sysreg(Emit *e, uint32_t insn, int read) {
         put(e, insn);
         return;
     }
+    rc_flush_all(e);
     uint8_t s = 15; /* free scratch: the spill below is empty */
     spill(e, &s, 1);
     if (read) {
@@ -1330,6 +1505,7 @@ static void put_native_sysreg(Emit *e, uint32_t insn, int read) {
 
 /* MRS/MSR of a PSTATE bit kept in cpu->pstate_extra at the same position as in the register. */
 static void put_pstate_bit(Emit *e, int rt, int bit, int read) {
+    rc_flush_all(e);
     uint32_t used = 1u << rt;
     uint8_t s[3];
     for (int i = 0; i < 3; i++) s[i] = pick(&used);
@@ -1454,6 +1630,7 @@ static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) 
     if (type == 0) return 0; /* the kernel's own path: leave it to the helper */
     int rt = insn & 0x1f;
     if (rt == 31) return 1;
+    rc_flush_all(e);
     if (!(e->flags & HV_BLOCK_EL1)) {
         put(e, 0xb9400000u | (HV_CPU_EL0_CNT / 4) << 10 | 28 << 5 | 6); /* ldr w6, [x28, #el0_cnt] */
         put(e, 0x36000000u | (physical ? 0u : 1u) << 19 | 6);         /* tbz w6, #enable, helper (patched) */
@@ -1571,11 +1748,13 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
        answer observed by selected account/activation/cloud processes. */
     if (insn == 0x1a9f07e8 && (e->flags & HV_BLOCK_EL1) && e->m->cpus[0] &&
         e->m->compat_match && e->m->compat_match(e->m->cpus[0], pc)) {
+        rc_flush_all(e);
         put_helper(e, pc, insn, HV_OP_COMPAT);
         return 0;
     }
     HvInsnKind kind = hv_classify(insn);
     if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) {
+        rc_flush_all(e);
         put_helper(e, pc, insn, HV_OP_FPTRAP);
         return 1;
     }
@@ -1602,6 +1781,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         return 0;
     case HV_INSN_SYSREG:
         if (translate_sysreg_inline(e, insn, pc)) return 0;
+        rc_flush_all(e);
         if (((insn >> 21) & 1) && ((insn >> 19) & 3)) { /* MRS */
             put_helper(e, pc, insn, HV_OP_MRS);
             return 0;
@@ -1677,6 +1857,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         put_exit(e, pc + 4);
         return 1;
     case HV_INSN_SYS: {
+        rc_flush_all(e);
         uint32_t crn = (insn >> 12) & 0xf, crm = (insn >> 8) & 0xf, op1 = (insn >> 16) & 7, op2 = (insn >> 5) & 7;
         /* Data-cache maintenance by VA or set/way: memory here is coherent, so
            there is nothing to do. DC ZVA writes memory and AT translates, so
@@ -1708,6 +1889,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
     case HV_INSN_BARRIER: {
         uint32_t op2 = (insn >> 5) & 7;
         if (op2 == 2) {
+            rc_flush_all(e);
             put_helper(e, pc, insn, HV_OP_CLREX);
             return 0;
         }
@@ -1715,6 +1897,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
             /* Writes that change how blocks are translated already left. What is
                left to synchronise is code invalidation, which sets exit_req: the
                chainable exit checks it. */
+            rc_flush_all(e);
             if (e->no_ijc) put_exit(e, pc + 4);
             else put_branch_exit(e, pc + 4, 0);
             return 1;
@@ -1723,6 +1906,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         return 0;
     }
     case HV_INSN_WAIT:
+        rc_flush_all(e);
         if (((insn >> 5) & 7) == 3 || ((insn >> 12) & 0xf) == 1) put_helper(e, pc, insn, HV_OP_WFI); /* WFI, WFIT, WFET */
         else { /* WFE: waiting for another CPU; the helper waits for the monitored word, then the block goes on */
             put_helper(e, pc, insn, HV_OP_WFE);
@@ -1733,15 +1917,18 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         put_exit(e, pc + 4);
         return 1;
     case HV_INSN_EXCEPTION:
+        rc_flush_all(e);
         put_helper(e, pc, insn, HV_OP_EXCEPTION);
         if ((insn & 0xffe0001f) == 0xd4000002 && (e->flags & HV_BLOCK_EL1)) return 0; /* HVC returns like a call */
         put_exit(e, pc + 4);
         return 1;
     case HV_INSN_ERET:
+        rc_flush_all(e);
         put_helper(e, pc, insn, HV_OP_ERET);
         put_exit(e, pc + 4);
         return 1;
     case HV_INSN_UNDEFINED:
+        rc_flush_all(e);
         put_helper(e, pc, insn, HV_OP_UNDEF);
         put_exit(e, pc + 4);
         return 1;
@@ -1838,6 +2025,7 @@ static int group_op(const HvMemOp *op) {
 static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {
     e->ngrp = 0;
     memset(e->gid, -1, sizeof e->gid);
+    memset(e->is_gend, 0, sizeof e->is_gend);
     if (e->nogroup || e->slow_mem) return;
     int cur[32];
     int64_t delta[32];
@@ -1925,6 +2113,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
             }
         }
         g->end = end;
+        e->is_gend[end] = 1;
     }
 }
 
@@ -1936,6 +2125,7 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
         if (!g->live || g->first >= ntrans) continue;
         uint32_t end = g->end < ntrans ? g->end : ntrans - 1;
         g->copy_at = e->n;
+        rc_reset(e);
         for (uint32_t i = g->first; i <= end; i++) {
             if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL) return -1;
             e->cur_pc = va + 4ull * i;
@@ -1943,6 +2133,7 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
             e->u_prev = e->u_live = 0;
             if (translate_one(e, code[i], va + 4ull * i)) return -1; /* cannot happen: groups hold no block ends */
         }
+        rc_flush_all(e);
         put(e, B_OP);
         patch_branch(&e->w[e->n - 1], (int64_t)e->after[end] - (e->n - 1));
     }
@@ -1972,6 +2163,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->m = m;
     e->nogroup = nogroup;
     e->u_live = e->u_prev = 0;
+    rc_reset(e);
 
     /* No prologue: hv_enter, chained exits and the indirect-branch cache all
        enter with guest x0 and x1 live. */
@@ -1992,11 +2184,15 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
             m->stats.kind_insns[k & 15]++;
             m->stats.kind_words[k & 15] += e->n - n0;
         }
+        if (e->is_gend[i]) rc_flush_all(e);
         e->after[i] = e->n;
         i++;
         if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->other_n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->nrel + 256 > MAX_RELS) break;
     }
-    if (!ended) put_branch_exit(e, b->va + 4ull * i, 1);
+    if (!ended) {
+        rc_flush_all(e);
+        put_branch_exit(e, b->va + 4ull * i, 1);
+    }
     b->ninsns = i;
     uint32_t inline_words = e->n;
     if (!e->nogroup && e->ngrp && emit_group_copies(e, code, b->va, i) != 0) return -1;
@@ -2029,12 +2225,17 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
 
 uint32_t hv_translate_last_words(void) { return E.flat ? E.pool_at : E.nhot; } /* hot words (no pool) of this thread's last block */
 
-/* A B, B.cond, CBZ or CBNZ now going off words away, if it reaches. 1 if it does. */
+/* A B, TBZ/TBNZ, B.cond, CBZ or CBNZ now going off words away, if it reaches. 1 if it does. */
 int hv_branch_retarget(uint32_t *w, int64_t off) {
     uint32_t op = *w;
     if ((op & 0x7c000000) == B_OP) {
         if (off < -(1 << 25) || off >= (1 << 25)) return 0;
         *w = (op & 0xfc000000) | (off & 0x3ffffff);
+        return 1;
+    }
+    if ((op & 0x7e000000) == 0x36000000) {
+        if (off < -(1 << 13) || off >= (1 << 13)) return 0;
+        *w = (op & ~(0x3fffu << 5)) | (uint32_t)(off & 0x3fff) << 5;
         return 1;
     }
     if (off < -(1 << 18) || off >= (1 << 18)) return 0;
