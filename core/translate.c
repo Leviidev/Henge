@@ -45,8 +45,7 @@ typedef struct {
     uint8_t restore[4]; /* scratch registers to reload from cpu->spill first */
     /* Loads and stores: redo the TLB check exactly (the fast one rejects an
        access in a page's last HV_TLB_ADJ bytes) and go back if it passes. */
-    uint8_t recheck, addr, t, u, bytes;
-    uint32_t tag_off;
+    uint8_t recheck, addr, t, u, bytes, is_store, el_idx;
     uint64_t site;      /* guest PC of the instruction that branches out of line */
     uint32_t retry;     /* loads and stores: where their translation starts, to run again after a refill */
     uint32_t rflags;    /* hv_tlb_refill's flags for it (0: no refill, straight to the helper) */
@@ -117,6 +116,7 @@ static __thread Emit E; /* each CPU translates on its own thread, outside the tr
 #define LDR_X(t, n, off) (0xf9400000u | ((uint32_t)(off) / 8) << 10 | (n) << 5 | (t))
 #define STP_X(t1, t2, n, off) (0xa9000000u | ((((uint32_t)(off) / 8) & 0x7f) << 15) | (t2) << 10 | (n) << 5 | (t1))
 #define LDP_X(t1, t2, n, off) (0xa9400000u | ((((uint32_t)(off) / 8) & 0x7f) << 15) | (t2) << 10 | (n) << 5 | (t1))
+#define LDP_X_S(t1, t2, n, off) (0xa9400000u | (((uint32_t)((int32_t)(off) / 8) & 0x7f) << 15) | (t2) << 10 | (n) << 5 | (t1))
 #define BR_X(n) (0xd61f0000u | (n) << 5)
 #define BLR_X(n) (0xd63f0000u | (n) << 5)
 #define SBFM_X(d, n, immr, imms) (0x93400000u | (immr) << 16 | (imms) << 10 | (n) << 5 | (d))
@@ -126,22 +126,24 @@ static __thread Emit E; /* each CPU translates on its own thread, outside the tr
 #define MOV_X(d, m) (0xaa0003e0u | (m) << 16 | (d))
 #define ADD_SP_TO(d) (0x910003e0u | (d)) /* add xd, sp, #0: what mov from SP is (an ORR would read XZR) */
 #define ADD_LSL(d, n, m, sh) (0x8b000000u | (m) << 16 | (sh) << 10 | (n) << 5 | (d))
+#define SUB_LSL(d, n, m, sh) (0xcb000000u | (m) << 16 | (sh) << 10 | (n) << 5 | (d))
 #define SUB_X(d, n, m) (0xcb000000u | (m) << 16 | (n) << 5 | (d))
 #define ADD_EXT(d, n, m, opt, sh) (0x8b200000u | (m) << 16 | (opt) << 13 | (sh) << 10 | (n) << 5 | (d))
 
 static void put(Emit *e, uint32_t w);
 
-/* T = where the TLB entry for the page of the address in register va is, for table `table` (0 EL0, 1 EL1, 2 EL1 with PAN),
-   in the layout in force (hv_tlb_tmajor, cpu.h). Returns the offset from T of the entry's first field. */
-static uint32_t put_tlb_slot(Emit *e, int T, int va, int table) {
+/* T = pointer just past the TLB entry for the page of the address in register va, for table `table`
+   (0 EL0, 1 EL1, 2 EL1 with PAN). Returns the small negative offset (-32..-96) from T to the entry's
+   first field (read_tag), so LDP loads (read_tag, addend) at +0 or (addend, write_tag) at +8 in one op. */
+static int32_t put_tlb_slot(Emit *e, int T, int va, int table) {
     put(e, UBFM_X(T, va, HV_TLB_PAGE_BITS, HV_TLB_PAGE_BITS + HV_TLB_BITS - 1));
     if (hv_tlb_tmajor) {
-        put(e, ADD_LSL(T, 28, T, 5));
-        if (table) put(e, 0x91400000u | (uint32_t)table * (HV_TLB_SIZE * 32 / 4096) << 10 | (uint32_t)T << 5 | (uint32_t)T); /* add T, T, #table's offset */
-        return HV_CPU_TLB;
+        put(e, SUB_LSL(T, 28, T, 5));
+        if (table) put(e, 0xd1400000u | (uint32_t)table * (HV_TLB_SIZE * 32 / 4096) << 10 | (uint32_t)T << 5 | (uint32_t)T); /* sub T, T, #table's offset */
+        return -32;
     }
-    put(e, ADD_LSL(T, 28, T, 7));
-    return HV_CPU_TLB + (uint32_t)table * HV_CPU_TLB_EL;
+    put(e, SUB_LSL(T, 28, T, 7));
+    return -32 - table * HV_CPU_TLB_EL;
 }
 #define CBNZ_X(t) (0xb5000000u | (t))
 #define CBZ_X(t) (0xb4000000u | (t))
@@ -424,11 +426,14 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     }
     uint32_t to_miss = ~0u;
     if (xa) {
-        /* The target page's fetch tag: its VA and addend, against what they were. */
+        /* The target page's fetch tag: its VA and addend, against what they were.
+           Entry `code` sits at x28 - (code + 1) * 32, and exec_tag is at +24 inside it. */
         int table = !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
-        uint32_t off = HV_CPU_TLB + hv_tlb_code((uint32_t)(target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table) * (uint32_t)sizeof(HvTlbEntry) + 16;
-        put(e, 0x91400000u | (off >> 12) << 10 | 28 << 5 | 7);  /* add x7, x28, #off & ~0xfff */
-        put(e, LDR_X(7, 7, off & 0xfff));
+        uint32_t code = hv_tlb_code((uint32_t)(target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+        uint32_t down = (((code + 1u) * 32u) + 4095u) & ~4095u;
+        uint32_t pos = down - (code + 1u) * 32u + 24u;
+        put(e, 0xd1400000u | (down >> 12) << 10 | 28 << 5 | 7);  /* sub x7, x28, #down */
+        put(e, LDR_X(7, 7, pos));
         put_lit(e, 15, hv_exec_key(target & ~((1ull << HV_TLB_PAGE_BITS) - 1), (int64_t)xa));
         put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15 */
         to_miss = e->n;
@@ -1010,16 +1015,16 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         } else {
             ch = op.rn;
         }
-        uint32_t gtlb = put_tlb_slot(e, T, ch, g_el);
-        put(e, LDR_X(U, T, gtlb + (grp->store ? 8 : 0)));
+        int32_t gtlb = put_tlb_slot(e, T, ch, g_el);
+        if (grp->store) put(e, LDP_X_S(T, U, T, gtlb + 8)); /* T = addend, U = write_tag */
+        else put(e, LDP_X_S(U, T, T, gtlb));                /* U = read_tag, T = addend */
         put(e, SUB_X(U, ch, U));
         if (len > HV_TLB_ADJ + 1) put_add_imm(e, U, U, len - 1 - HV_TLB_ADJ);
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
         put(e, CBNZ_X(U));
         put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .nrestore = 3, .restore = {A, T, U}});
-        put(e, LDR_X(U, T, gtlb + 24));
-        put(e, STR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
-        put(e, ADD_LSL(A, ch, U, 0)); /* host address of base + lo */
+        put(e, STR_X(T, 28, HV_CPU_GADDEND + 8 * grp->slot));
+        put(e, ADD_LSL(A, ch, T, 0)); /* host address of base + lo */
     } else if (role == 2) {
         if (!(e->u_prev == grp->slot + 1 && U == 15)) put(e, LDR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
         put(e, op.rn == 31 ? ADD_EXT(A, 31, U, 3, 0) : ADD_LSL(A, op.rn, U, 0)); /* host address of the base */
@@ -1068,8 +1073,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     int el_idx = g_el;
     uint32_t slow = ~0u;
     if (!role) {
-    uint32_t tlb = put_tlb_slot(e, T, addr, el_idx);
-    put(e, LDR_X(U, T, tlb + (op.store ? 8 : 0)));
+    int32_t tlb = put_tlb_slot(e, T, addr, el_idx);
+    if (op.store) put(e, LDP_X_S(T, U, T, tlb + 8)); /* T = addend (+8), U = write_tag (+16) */
+    else put(e, LDP_X_S(U, T, T, tlb));              /* U = read_tag (+0), T = addend (+8) */
     put(e, SUB_X(U, addr, U));
     if (op.align && op.bytes > 1) {
         /* and U, U, #~(0x3fff & ~(bytes-1)) after taking the adjustment back off:
@@ -1092,13 +1098,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                         see machine.c); with HV_RECHECK=0 such an access takes the refill, which sends it to the helper. */
                      .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ + 1, .addr = (uint8_t)addr,
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
-                     .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags});
+                     .is_store = (uint8_t)op.store, .el_idx = (uint8_t)el_idx, .retry = retry, .rflags = rflags});
     slow = e->nool - 1;
-    put(e, LDR_X(U, T, tlb + 24));
     }
-    /* Single loads and stores take [addr, addend] directly; the rest want the host address in A. */
+    /* Single loads and stores take [addr, addend] directly (T holds addend); the rest want the host address in A. */
     int reg_offset = op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA;
-    if (!reg_offset && !role) put(e, ADD_LSL(A, addr, U, 0));
+    if (!reg_offset && !role) put(e, ADD_LSL(A, addr, T, 0));
     if (role) {
         int64_t scale = 1ll << op.size;
         int fits = pair ? gimm % scale == 0 && gimm / scale >= -64 && gimm / scale < 64
@@ -1109,12 +1114,15 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         }
     }
 
-    /* Stand-ins for x18/x28 operands: Rt (or Rs for RMW) in T, the other in U. */
+    /* Stand-ins for stolen operands: when reg_offset && !role, T holds addend so Rt uses U;
+       else T and U are both free. */
     int rt = op.rt, rt2 = op.rt2, rs = op.rs;
     int rt_stolen = !op.vec && is_stolen(op.rt);
     int rt2_stolen = pair && !op.vec && is_stolen(op.rt2);
     int rs_stolen = rmw && is_stolen(op.rs);
-    if (rmw) {
+    if (reg_offset && !role) {
+        if (rt_stolen) rt = U;
+    } else if (rmw) {
         if (rs_stolen) rs = T;
         if (rt_stolen) rt = (op.rt == op.rs) ? T : U;
     } else {
@@ -1150,8 +1158,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             out = size << 30 | 0x39000000u | (uint32_t)op.vec << 26 | opc << 22 | (uint32_t)(gimm >> op.size) << 10 | (uint32_t)A << 5 | rt;
         else if (role) /* LDUR/STUR [A, #gimm] */
             out = size << 30 | 0x38000000u | (uint32_t)op.vec << 26 | opc << 22 | ((uint32_t)gimm & 0x1ff) << 12 | (uint32_t)A << 5 | rt;
-        else /* LDR/STR (register), LSL #0: [addr, U] */
-            out = size << 30 | 0x38206800u | (uint32_t)op.vec << 26 | opc << 22 | (uint32_t)U << 16 | (uint32_t)addr << 5 | rt;
+        else /* LDR/STR (register), LSL #0: [addr, T] */
+            out = size << 30 | 0x38206800u | (uint32_t)op.vec << 26 | opc << 22 | (uint32_t)T << 16 | (uint32_t)addr << 5 | rt;
         break;
     }
     case HV_MEM_VEC_MULTI:
@@ -1228,15 +1236,14 @@ static void translate_ic_ivau(Emit *e, uint32_t insn, uint64_t pc) {
     if (is_stolen(rt)) put(e, LDR_X(A, 28, slot_of(rt)));
     else put(e, MOV_X(A, rt)); /* rt 31 is XZR here */
     int el_idx = (e->flags & HV_BLOCK_PAN) ? 2 : 1;
-    uint32_t tlb = put_tlb_slot(e, T, A, el_idx);
-    put(e, LDR_X(U, T, tlb + 0)); /* read tag */
+    int32_t tlb = put_tlb_slot(e, T, A, el_idx);
+    put(e, LDP_X_S(U, T, T, tlb)); /* U = read_tag, T = addend */
     put(e, SUB_X(U, A, U));
     put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
     put(e, CBNZ_X(U));
     put_ool(e, (Ool){.kind = OOL_SYS, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U}});
     uint32_t o1 = e->nool - 1;
-    put(e, LDR_X(U, T, tlb + 24));
-    put(e, ADD_LSL(A, A, U, 0));                                   /* host address */
+    put(e, ADD_LSL(A, A, T, 0));                                   /* host address */
     put_lit(e, U, (uint64_t)(uintptr_t)ram->host);
     put(e, SUB_X(A, A, U));
     put(e, UBFM_X(A, A, HV_TLB_PAGE_BITS, 63));                    /* page index in the main RAM */
@@ -1264,15 +1271,14 @@ static void translate_dc_zva(Emit *e, uint32_t insn, uint64_t pc) {
     else put(e, MOV_X(A, rt)); /* rt 31 is XZR here */
     put(e, 0x92400000u | 58u << 16 | 57u << 10 | A << 5 | A); /* and A, A, #~63 */
     int el_idx = !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
-    uint32_t tlb = put_tlb_slot(e, T, A, el_idx);
-    put(e, LDR_X(U, T, tlb + 8)); /* write tag */
+    int32_t tlb = put_tlb_slot(e, T, A, el_idx);
+    put(e, LDP_X_S(T, U, T, tlb + 8)); /* T = addend, U = write_tag */
     put(e, SUB_X(U, A, U));
     put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
     put(e, CBNZ_X(U));
     put_ool(e, (Ool){.kind = OOL_SYS, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U}});
     uint32_t slow = e->nool - 1;
-    put(e, LDR_X(U, T, tlb + 24));
-    put(e, ADD_LSL(A, A, U, 0));
+    put(e, ADD_LSL(A, A, T, 0));
     put(e, 0xd50b7420u | A); /* dc zva, A */
     unspill(e, s, 3);
     e->ool[slow].join = e->n;
@@ -1782,7 +1788,9 @@ static void emit_ool(Emit *e) {
         }
         uint32_t site_at = link_site(e, o->at);
         if (o->recheck) { /* the fast check refuses a page's last 15 bytes: check exactly, and go back if it fits */
-            put(e, LDR_X(o->u, o->t, o->tag_off));
+            int32_t tlb = put_tlb_slot(e, o->t, o->addr, o->el_idx);
+            if (o->is_store) put(e, LDP_X_S(o->t, o->u, o->t, tlb + 8)); /* t = addend, u = write_tag */
+            else put(e, LDP_X_S(o->u, o->t, o->t, tlb));                 /* u = read_tag, t = addend */
             put(e, SUB_X(o->u, o->addr, o->u));
             put_add_imm(e, o->u, o->u, (int64_t)o->bytes - 1 - HV_TLB_ADJ);
             put(e, UBFM_X(o->u, o->u, HV_TLB_PAGE_BITS, 63));
