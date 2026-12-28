@@ -23,8 +23,12 @@ typedef struct HvAes {
     HvAesKey key[2];
     uint32_t iv[4][4];
     int encrypt, cbc;
+    void *cryptor[2][2][2]; /* cached CCCryptorRef per [key_ctx][encrypt][cbc] */
+    uint8_t *scratch;       /* reusable buffer only for partially overlapping src/dst DMA */
+    size_t scratch_cap;
 } HvAes;
 
 HvAes *hv_aes_create(HvMachine *m, HvGic *gic, uint64_t pa1, uint64_t pa2, int intid);
+void hv_aes_free(HvAes *a);
 
 #endif

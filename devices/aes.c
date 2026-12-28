@@ -41,6 +41,23 @@ static int has_payload(HvAes *a, uint32_t words) {
     return a->fifo_idx >= words + 1;
 }
 
+static void drop_cryptors(HvAes *a, uint32_t ctx) {
+    for (int enc = 0; enc < 2; enc++)
+        for (int cbc = 0; cbc < 2; cbc++)
+            if (a->cryptor[ctx][enc][cbc]) {
+                CCCryptorRelease((CCCryptorRef)a->cryptor[ctx][enc][cbc]);
+                a->cryptor[ctx][enc][cbc] = NULL;
+            }
+}
+
+void hv_aes_free(HvAes *a) {
+    if (!a) return;
+    drop_cryptors(a, 0);
+    drop_cryptors(a, 1);
+    free(a->scratch);
+    free(a);
+}
+
 static int cmd_key(HvAes *a) {
     uint32_t cmd = a->fifo[0];
     uint32_t sel = (cmd >> 24) & 7, ctx = (cmd >> 27) & 1, mode = (cmd >> 16) & 3;
@@ -56,14 +73,23 @@ static int cmd_key(HvAes *a) {
             seen |= 1u << sel;
             fprintf(stderr, "hengevm: aes: key select %u (cmd %08x)%s\n", sel, cmd, sel <= 3 ? "" : " not modelled");
         }
-        if (sel <= 3) a->key[ctx] = builtin(sel);
+        if (sel <= 3) {
+            HvAesKey bk = builtin(sel);
+            if (a->key[ctx].len != bk.len || memcmp(a->key[ctx].key, bk.key, bk.len) != 0) {
+                a->key[ctx] = bk;
+                drop_cryptors(a, ctx);
+            }
+        }
         return 1;
     }
     uint32_t len = key_lens[(cmd >> 22) & 3];
     if (len > sizeof a->key[ctx].key) return 1;
     if (!has_payload(a, len / 4)) return 0; /* wait for the key words */
-    memcpy(a->key[ctx].key, &a->fifo[1], len);
-    a->key[ctx].len = len;
+    if (a->key[ctx].len != len || memcmp(a->key[ctx].key, &a->fifo[1], len) != 0) {
+        memcpy(a->key[ctx].key, &a->fifo[1], len);
+        a->key[ctx].len = len;
+        drop_cryptors(a, ctx);
+    }
     return 1;
 }
 
@@ -91,14 +117,42 @@ static int cmd_data(HvAes *a) {
                                (unsigned long long)src, (unsigned long long)dst, len);
         return 1;
     }
-    uint8_t *tmp = malloc(len ? len : 1);
-    size_t moved = 0;
-    CCCryptorStatus st = CCCrypt(a->encrypt ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, a->cbc ? 0 : kCCOptionECBMode,
-                                 k->key, k->len, a->cbc ? (const void *)a->iv[iv_ctx] : NULL, in, len, tmp, len,
-                                 &moved);
-    if (st == kCCSuccess) memcpy(out, tmp, len), hv_dma_written(a->m, dst, len);
-    else if (a->m->log) fprintf(stderr, "hengevm: aes: cipher failed (%d), length %u\n", (int)st, len);
-    free(tmp);
+    if (!len) return 1;
+    if (len & 15) {
+        if (a->m->log) fprintf(stderr, "hengevm: aes: unaligned length %u\n", len);
+        return 1;
+    }
+    int enc = a->encrypt ? 1 : 0, cbc = a->cbc ? 1 : 0;
+    CCCryptorRef ref = (CCCryptorRef)a->cryptor[key_ctx][enc][cbc];
+    CCCryptorStatus st = kCCSuccess;
+    if (!ref) {
+        st = CCCryptorCreate(enc ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, cbc ? 0 : kCCOptionECBMode,
+                             k->key, k->len, cbc ? (const void *)a->iv[iv_ctx] : NULL, &ref);
+        if (st == kCCSuccess) a->cryptor[key_ctx][enc][cbc] = (void *)ref;
+    } else if (cbc) {
+        st = CCCryptorReset(ref, a->iv[iv_ctx]);
+    }
+    if (st == kCCSuccess) {
+        int partial_overlap = in != out && (in + len > out && out + len > in);
+        uint8_t *dst_buf = out;
+        if (partial_overlap) {
+            if (len > a->scratch_cap) {
+                uint8_t *nb = realloc(a->scratch, len);
+                if (!nb) return 1;
+                a->scratch = nb;
+                a->scratch_cap = len;
+            }
+            dst_buf = a->scratch;
+        }
+        size_t moved = 0;
+        st = CCCryptorUpdate(ref, in, len, dst_buf, len, &moved);
+        if (st == kCCSuccess) {
+            if (partial_overlap) memcpy(out, dst_buf, len);
+            hv_dma_written(a->m, dst, len);
+        }
+    }
+    if (st != kCCSuccess && a->m->log)
+        fprintf(stderr, "hengevm: aes: cipher failed (%d), length %u\n", (int)st, len);
     return 1;
 }
 

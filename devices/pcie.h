@@ -25,6 +25,13 @@ typedef struct HvPciDev {
     void (*bar_write)(struct HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned size);
 } HvPciDev;
 
+typedef struct HvPciActiveBar {
+    uint64_t base;
+    uint64_t size;
+    HvPciDev *dev;
+    int bar;
+} HvPciActiveBar;
+
 typedef struct HvPcie {
     HvMachine *m;
     HvGic *gic;
@@ -33,6 +40,9 @@ typedef struct HvPcie {
     HvPciDev *dev[HV_PCI_SLOTS];
     HvPciDev bridge;
     uint64_t mmio_base, mmio_size;
+    HvPciActiveBar active_bars[HV_PCI_SLOTS * 6];
+    int nactive_bars;
+    int last_bar;
 } HvPcie;
 
 HvPcie *hv_pcie_create(HvMachine *m, HvGic *gic, uint64_t ecam_pa, uint64_t ecam_size, uint64_t mmio_pa,
