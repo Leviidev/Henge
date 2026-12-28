@@ -20,6 +20,7 @@ typedef struct HvGicActive {
 typedef struct HvGicCpu {
     uint8_t group[32], grpmod[32], enabled[32], latch[32], level[32], active[32], priority[32], edge[32];
     uint32_t waker;
+    uint32_t ppi_on;             /* SGIs/PPIs that may be enabled (superset, in former alignment padding) */
     uint64_t pmr, bpr0, bpr1, icc_ctlr, igrpen0, igrpen1, sre;
     uint64_t ap0r, ap1r;         /* active priority bits, one per priority level >> 3 */
     HvGicActive stack[32];       /* acknowledged, not yet priority-dropped */
