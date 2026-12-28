@@ -35,6 +35,7 @@ void hv_flush_blocks(HvMachine *m) {
             memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
         }
     memset(m->hash, 0, sizeof m->hash);
+    memset(m->uexec_bloom, 0, sizeof m->uexec_bloom);
     m->nblocks = 0;
     m->nslots = 0;
     m->nxchained = 0;
@@ -205,6 +206,10 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         seen_va[hv >> 6] |= 1ull << (hv & 63);
         seen_vapa[hp >> 6] |= 1ull << (hp & 63);
     }
+    if (!(flags & HV_BLOCK_EL1)) {
+        uint32_t ub = (uint32_t)(va >> HV_TLB_PAGE_BITS) & 32767u;
+        __atomic_fetch_or(&m->uexec_bloom[ub >> 6], 1ull << (ub & 63u), __ATOMIC_RELAXED);
+    }
     m->nblocks++;
     b->next = m->hash[h];
     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
@@ -288,7 +293,7 @@ static void *fast_resume(HvCpu *cpu) {
         return NULL;
     }
     if ((p->irq_line && !(cpu->daif & HV_PSTATE_I)) || (p->fiq_line && !(cpu->daif & HV_PSTATE_F))) { if (m->stats_interval) m->stats.fr_fail[2]++; return NULL; }
-    if (cpu->timer_due && mach_absolute_time() >= cpu->timer_due) { if (m->stats_interval) m->stats.fr_fail[3]++; return NULL; }
+    if (cpu->timer_due && (!(cpu->daif & HV_PSTATE_I) || !(cpu->daif & HV_PSTATE_F)) && mach_absolute_time() >= cpu->timer_due) { if (m->stats_interval) m->stats.fr_fail[3]++; return NULL; }
     uint32_t flags = block_flags(cpu);
     int kernel = flags & HV_BLOCK_EL1;
     uint64_t va = cpu->pc;
@@ -496,7 +501,8 @@ static int wait_for_interrupt(HvCpu *cpu) {
     hv_big_lock(m);
     m->stats.wfi++;
     m->stats.wfi_ticks += mach_absolute_time() - t0;
-    m->tick(m, cpu);
+    if (!__atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED))
+        cpu->timer_due = m->tick(m, cpu);
     return 0;
 }
 

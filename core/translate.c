@@ -1000,18 +1000,22 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         put_branch_exit(e, pc + 4, 1);
         return 1;
     }
-    uint8_t s = 15; /* free scratch: the spill below is empty */
+    uint8_t s = 15; /* free scratch (never spilled/restored) */
+    int hoist = hoist_check(e, target, pc);
     int cached = use_rc(e) ? rc_find(e, rt) : -1;
-    if (cached >= 0) {
+    if (cached >= 0 && !(hoist && rc_host[cached] == 15)) {
         s = rc_host[cached];
     } else {
-        e->rc_guest[2] = -1;
-        spill(e, &s, 1);
+        s = hoist ? 6 : 15;
+        e->rc_guest[s == 6 ? 0 : 2] = -1;
         put(e, LDR_X(s, 28, slot_of(rt)));
     }
+    if (hoist) {
+        e->rc_guest[2] = -1;
+        put_hoisted_check(e, (bare & ~0x1fu) | s, target, pc);
+    }
     put(e, (bare & ~0x1fu) | s);
-    put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .nrestore = 1, .restore = {s}, .plain = 1});
-    unspill(e, &s, 1);
+    put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
     if (superblocks() && go_on(e, pc)) return 0;
     rc_reset(e);
     put_branch_exit(e, pc + 4, 1);
@@ -1558,11 +1562,16 @@ static int translate_msr_inline(Emit *e, uint32_t insn, uint64_t pc) {
             put(e, (field == 036 ? 0xaa000000u : 0x8a200000u) | 7 << 16 | 6 << 5 | 6); /* orr / bic x6, x6, x7 */
         }
         put(e, STR_X(6, 28, HV_CPU_DAIF));
-        if (field != 036 || daif_reg) { /* it may have unmasked something */
+        if (daif_reg || (field == 037 && (imm & 3))) { /* it may have unmasked I or F */
             put(e, LDR_X(7, 28, HV_CPU_LINES_PTR));
-            put(e, LDR_X(7, 7, 0));                                                  /* irq and fiq lines */
-            put(e, CBNZ_X(7));
-            put_ool(e, (Ool){.kind = OOL_EXIT, .pc = pc + 4});
+            if (!daif_reg && (imm & 3) == 2) {
+                put(e, 0xb9400000u | 7u << 5 | 7u);                                  /* ldr w7, [x7, #0] (irq_line only) */
+                put(e, 0x35000007u);                                                 /* cbnz w7, ool */
+            } else {
+                put(e, LDR_X(7, 7, 0));                                              /* irq and fiq lines */
+                put(e, CBNZ_X(7));
+            }
+            put_ool(e, (Ool){.kind = OOL_EXIT, .pc = pc + 4, .plain = 3});
         }
         return 1;
     }
@@ -1760,6 +1769,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
     }
     switch (kind) {
     case HV_INSN_COPY:
+        if (insn == 0xd503201fu || (insn & 0xffffff3fu) == 0xd503241fu) return 0; /* elide NOP and BTI hints */
         translate_copy(e, insn);
         return 0;
     case HV_INSN_PCREL:
@@ -1819,7 +1829,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
                 /* An interrupt this let through is taken before the next instruction. */
                 put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 6); /* ldr w6, [x28, #exit_req] */
                 put(e, 0x35000000u | 6);                                         /* cbnz w6, out of line */
-                put_ool(e, (Ool){.kind = OOL_EXIT, .pc = pc + 4});
+                put_ool(e, (Ool){.kind = OOL_EXIT, .pc = pc + 4, .plain = 3});
                 return 0;
             }
             if (!imm_form && reg == SR(3, 0, 4, 2, 0) && (e->flags & HV_BLOCK_EL1) && !e->no_ijc) {
@@ -1889,8 +1899,10 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
     case HV_INSN_BARRIER: {
         uint32_t op2 = (insn >> 5) & 7;
         if (op2 == 2) {
-            rc_flush_all(e);
-            put_helper(e, pc, insn, HV_OP_CLREX);
+            /* CLREX: clear the guest's exclusive monitor address inline without a helper round-trip. */
+            e->rc_guest[2] = -1;
+            put(e, 0x9280000fu);                      /* movn x15, #0 (~0ull) */
+            put(e, STR_X(15, 28, HV_CPU_EXCL_ADDR));
             return 0;
         }
         if (op2 == 6) { /* ISB: later instructions must see earlier system register writes */
@@ -1997,12 +2009,17 @@ static void emit_ool(Emit *e) {
         unspill(e, o->restore, o->nrestore);
         if (o->kind == OOL_EXIT) {
             e->cur_pc = o->site;
-            put_branch_exit(e, o->pc, o->plain); /* branches, and exits for interrupts let through */
-            /* With nothing to do on the way, chaining can take the hot part's own branch there:
-               a taken branch that goes where it means to, like the guest's, in place of two. */
-            if (e->site_direct && !o->nrestore && (e->flat || (e->hot[site_at] & 0x7e000000) != 0x36000000)) {
-                e->site[e->nsite - 1].has_cond = 1;
-                e->site[e->nsite - 1].cond_at = site_at;
+            if (o->plain == 3) {
+                /* Unchainable exit (e.g. MSR DAIF unmasking a pending interrupt): must always reach the dispatcher. */
+                put_exit(e, o->pc);
+            } else {
+                put_branch_exit(e, o->pc, o->plain); /* branches */
+                /* With nothing to do on the way, chaining can take the hot part's own branch there:
+                   a taken branch that goes where it means to, like the guest's, in place of two. */
+                if (e->site_direct && !o->nrestore && (e->flat || (e->hot[site_at] & 0x7e000000) != 0x36000000)) {
+                    e->site[e->nsite - 1].has_cond = 1;
+                    e->site[e->nsite - 1].cond_at = site_at;
+                }
             }
         } else {
             put_helper(e, o->pc, o->insn, o->kind == OOL_SYS ? HV_OP_SYS : o->kind == OOL_MRS ? HV_OP_MRS : HV_OP_MEM);
