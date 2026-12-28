@@ -6,6 +6,7 @@
 #include "classify.h"
 #include "memop.h"
 #include "mmu.h"
+#include "window.h"
 #include "operands.h"
 
 /* A block has two parts. The hot part is the code that runs every time: the translated
@@ -51,6 +52,7 @@ typedef struct {
     uint32_t retry;     /* loads and stores: where their translation starts, to run again after a refill */
     uint32_t rflags;    /* hv_tlb_refill's flags for it (0: no refill, straight to the helper) */
     uint8_t plain;      /* exits: an ordinary branch (see put_branch_exit); 2: one whose exit_req check is done already */
+    uint8_t cold;       /* emitted inside the cold section (e.g. HV_EL0_WINDOW Lfull fallback) */
 } Ool;
 
 /* Loads and stores on one base register, close together in a block: the first
@@ -233,6 +235,7 @@ static void put_lit(Emit *e, int reg, uint64_t value) {
 static void put_ool(Emit *e, Ool o) {
     o.at = e->n - 1; /* the branch just emitted */
     o.site = e->cur_pc;
+    o.cold = (uint8_t)(e->in_cold && !e->flat);
     e->ool[e->nool++] = o;
 }
 
@@ -1067,7 +1070,29 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
        makes an access that runs into the next page miss. Uses no flags. */
     int el_idx = g_el;
     uint32_t slow = ~0u;
-    if (!role) {
+    /* HV_EL0_WINDOW (window.c): user memory is mapped at win_base + VA, so the access runs on that address
+       when the VA is below 2^bits. A page not mapped there faults; the handler maps it if the TLB entry
+       allows the access, or else sends the context to Lfull (in the cold section), the usual TLB path,
+       through the ADR XZR marker that follows the access (it reads the marker's target). */
+    int win_bits = hv_window_enabled();
+    uint8_t sp_tmp[4];
+    int win = win_bits && !role && !e->in_cold && !e->flat && g_el == 0 && (op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_PAIR) &&
+              !vec_kind && !rmw && !op.align && !e->slow_mem && !need_spill(s, 3, sp_tmp);
+    /* A pair's host address goes in its own register: Lfull needs the guest one again. When that is A, T
+       (free after the addend) holds it instead, unless T stands in for Rt. */
+    int host = A;
+    if (win && op.kind == HV_MEM_PAIR && addr == A) {
+        if (!op.vec && is_stolen(op.rt)) win = 0;
+        else host = T;
+    }
+    uint32_t win_cbnz = 0, win_access = 0, win_adr = 0;
+    if (win) {
+        put(e, UBFM_X(U, addr, (uint32_t)win_bits, 63)); /* lsr U, addr, #bits */
+        win_cbnz = e->n;
+        put(e, CBNZ_X(U)); /* not-taken branch to cold Lfull */
+        put(e, LDR_X(U, 28, HV_CPU_WIN_BASE));
+        win_access = e->n;
+    } else if (!role) {
     uint32_t tlb = put_tlb_slot(e, T, addr, el_idx);
     put(e, LDR_X(U, T, tlb + (op.store ? 8 : 0)));
     put(e, SUB_X(U, addr, U));
@@ -1098,7 +1123,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     }
     /* Single loads and stores take [addr, addend] directly; the rest want the host address in A. */
     int reg_offset = op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA;
-    if (!reg_offset && !role) put(e, ADD_LSL(A, addr, U, 0));
+    if (!reg_offset && !role) put(e, ADD_LSL(host, addr, U, 0));
     if (role) {
         int64_t scale = 1ll << op.size;
         int fits = pair ? gimm % scale == 0 && gimm / scale >= -64 && gimm / scale < 64
@@ -1131,7 +1156,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     switch (op.kind) {
     case HV_MEM_PAIR: {
         uint32_t opc = op.vec ? op.size - 2u : (op.sign ? 1u : op.size == 3 ? 2u : 0u);
-        out = opc << 30 | 0x29000000u | (uint32_t)op.vec << 26 | (uint32_t)op.load << 22 | rt2 << 10 | A << 5 | rt;
+        out = opc << 30 | 0x29000000u | (uint32_t)op.vec << 26 | (uint32_t)op.load << 22 | rt2 << 10 | (uint32_t)host << 5 | rt;
         if (role) out |= ((uint32_t)(gimm >> op.size) & 0x7f) << 15;
         break;
     }
@@ -1165,6 +1190,10 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         break;
     }
     put(e, out);
+    if (win) { /* adr xzr, Lfull_cold: executes as nothing; the fault handler reads where it points */
+        win_adr = e->n;
+        put(e, 0x1000001fu);
+    }
 
     if (rmw) {
         if (rs_stolen && op.kind == HV_MEM_CAS) put(e, STR_X(rs, 28, slot_of(op.rs)));
@@ -1194,7 +1223,35 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         if (base_stolen && !sp_base) put(e, STR_X(T, 28, slot_of(op.rn)));
     }
     unspill(e, s, 3);
-    if (slow != ~0u) e->ool[slow].join = e->n;
+    if (win) {
+        uint32_t win_join_hot = e->n;
+        cold_on(e);
+        uint32_t cold_full = e->n;
+        plink(e, win_cbnz, 0, cold_full, 1);
+        plink(e, win_adr, 0, cold_full, 1);
+        uint32_t tlb = put_tlb_slot(e, T, addr, el_idx);
+        put(e, LDR_X(U, T, tlb + (op.store ? 8 : 0)));
+        put(e, SUB_X(U, addr, U));
+        if (op.bytes > HV_TLB_ADJ + 1) put_add_imm(e, U, U, op.bytes - 1 - HV_TLB_ADJ);
+        put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
+        put(e, CBNZ_X(U));
+        int can_refill = op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64;
+        uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+        put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
+                         .recheck = hv_knob[HV_K_RECHECK] && op.bytes <= HV_TLB_ADJ + 1, .addr = (uint8_t)addr,
+                         .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
+                         .tag_off = tlb + (op.store ? 8 : 0), .retry = cold_full, .rflags = rflags});
+        slow = e->nool - 1;
+        put(e, LDR_X(U, T, tlb + 24));
+        put(e, B_OP);
+        plink(e, e->n - 1, 1, win_access, 0);
+        e->ool[slow].join = e->n;
+        put(e, B_OP);
+        plink(e, e->n - 1, 1, win_join_hot, 0);
+        cold_off(e);
+    } else if (slow != ~0u) {
+        e->ool[slow].join = e->n;
+    }
     /* Stand-ins for x18/x28 and writeback may have used U. */
     if (role && U == 15 && !rt2_stolen && !(rt_stolen && rt == U) && op.mode == HV_ADDR_OFFSET) e->u_live = grp->slot + 1;
 }
@@ -1756,31 +1813,31 @@ static void patch_branch(uint32_t *w, int64_t off) {
     else *w = (op & ~(0x7ffffu << 5)) | (uint32_t)(off & 0x7ffff) << 5; /* B.cond, CBZ, LDR literal */
 }
 
-/* The hot-part branch at `at` to the next cold word. TBZ and TBNZ reach only 32 KB, so they
-   go through one word at the end of the hot part. */
-static uint32_t link_site(Emit *e, uint32_t at) {
-    if (!e->flat && (e->hot[at] & 0x7e000000) == 0x36000000) {
+/* The branch at `at` (in hot or cold) to the next cold word. Hot TBZ and TBNZ reach only 32 KB,
+   so they go through one word at the end of the hot part. */
+static uint32_t link_site(Emit *e, uint32_t at, int from_cold) {
+    if (!from_cold && !e->flat && (e->hot[at] & 0x7e000000) == 0x36000000) {
         uint32_t v = e->other_n++;
         if (v < MAX_WORDS) e->hot[v] = B_OP;
         patch_branch(&e->hot[at], (int64_t)v - at);
         at = v;
     }
-    link_here(e, at, 0);
+    link_here(e, at, from_cold);
     return at;
 }
 
-/* Written in the cold part; everything it branches back to is in the hot one. */
+/* Written in the cold part; branches back to hot or to a cold fallback according to o->cold. */
 static void emit_ool(Emit *e) {
     for (uint32_t i = 0; i < e->nool; i++) {
         Ool *o = &e->ool[i];
         int refill = o->kind == OOL_SLOW && o->rflags;
         uint32_t retry = o->retry;
-        if (refill && !e->flat) { /* the refill's way back counts words, so a word near it to go on from */
+        if (refill && !e->flat && !o->cold) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
             put(e, B_OP);
             plink(e, retry, 1, o->retry, 0);
         }
-        uint32_t site_at = link_site(e, o->at);
+        uint32_t site_at = link_site(e, o->at, o->cold);
         if (o->recheck) { /* the fast check refuses a page's last 15 bytes: check exactly, and go back if it fits */
             put(e, LDR_X(o->u, o->t, o->tag_off));
             put(e, SUB_X(o->u, o->addr, o->u));
@@ -1788,7 +1845,7 @@ static void emit_ool(Emit *e) {
             put(e, UBFM_X(o->u, o->u, HV_TLB_PAGE_BITS, 63));
             put(e, CBNZ_X(o->u) | 2u << 5); /* cbnz u, +2: a real miss */
             put(e, B_OP);
-            plink(e, e->n - 1, 1, o->at + 1, 0);
+            plink(e, e->n - 1, 1, o->at + 1, o->cold);
         }
         if (o->kind == OOL_GROUP) {
             unspill(e, o->restore, o->nrestore);
@@ -1804,7 +1861,7 @@ static void emit_ool(Emit *e) {
             unspill(e, o->restore, o->nrestore);
             put_helper_refill(e, o->pc, o->insn, o->rflags, retry);
             put(e, B_OP);
-            plink(e, e->n - 1, 1, o->join, 0);
+            plink(e, e->n - 1, 1, o->join, o->cold);
             continue;
         }
         unspill(e, o->restore, o->nrestore);
@@ -1813,14 +1870,14 @@ static void emit_ool(Emit *e) {
             put_branch_exit(e, o->pc, o->plain); /* branches, and exits for interrupts let through */
             /* With nothing to do on the way, chaining can take the hot part's own branch there:
                a taken branch that goes where it means to, like the guest's, in place of two. */
-            if (e->site_direct && !o->nrestore && (e->flat || (e->hot[site_at] & 0x7e000000) != 0x36000000)) {
+            if (!o->cold && e->site_direct && !o->nrestore && (e->flat || (e->hot[site_at] & 0x7e000000) != 0x36000000)) {
                 e->site[e->nsite - 1].has_cond = 1;
                 e->site[e->nsite - 1].cond_at = site_at;
             }
         } else {
             put_helper(e, o->pc, o->insn, o->kind == OOL_SYS ? HV_OP_SYS : o->kind == OOL_MRS ? HV_OP_MRS : HV_OP_MEM);
             put(e, B_OP);
-            plink(e, e->n - 1, 1, o->join, 0);
+            plink(e, e->n - 1, 1, o->join, o->cold);
         }
     }
 }
@@ -1839,6 +1896,10 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
     e->ngrp = 0;
     memset(e->gid, -1, sizeof e->gid);
     if (e->nogroup || e->slow_mem) return;
+    /* HV_WINDOW_NOGROUP: user blocks leave every access to the window (an A/B against grouping's one TLB check). */
+    static int win_nogroup = -1;
+    if (win_nogroup < 0) win_nogroup = getenv("HV_WINDOW_NOGROUP") != NULL;
+    if (win_nogroup && hv_window_enabled() && !(e->flags & HV_BLOCK_EL1)) return;
     int cur[32];
     int64_t delta[32];
     for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;

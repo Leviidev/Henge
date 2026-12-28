@@ -4,6 +4,8 @@
 #include <mach/mach_time.h>
 
 #include "translate.h"
+#include "window.h"
+#include <signal.h>
 #include <stdlib.h>
 
 DECLARE_PROGRAM(bench_calls);
@@ -28,10 +30,23 @@ static double now_ms(void) {
     return (double)mach_absolute_time() * tb.numer / tb.denom / 1e6;
 }
 
+static HvMachine *sig_m;
+static void win_sig(int sig, siginfo_t *info, void *ctx) {
+    if (hv_window_signal(sig_m, info, ctx)) return;
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static HvMachine m;
     if (hv_machine_init(&m, 4 << 20) != 0) return 1;
+    if (hv_window_enabled()) {
+        sig_m = &m;
+        struct sigaction sa = {.sa_sigaction = win_sig, .sa_flags = SA_SIGINFO};
+        sigaction(SIGBUS, &sa, NULL);
+        sigaction(SIGSEGV, &sa, NULL);
+    }
     m.chain = 1;
     hv_machine_add_ram(&m, (uint64_t)(uintptr_t)bench_programs_begin, bench_programs_finish - bench_programs_begin,
                        (void *)bench_programs_begin, 1);
