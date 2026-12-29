@@ -215,3 +215,56 @@ Raw logs stay in my local `henge-worktrees` folder and are not in the repo. I ca
 - My unpublished handoff notes of 2026-11-12 (items 13, 15, 19, 21, 22), the fork's `docs/status-2026-11-13.md`, and the tracking issue oliverames/Henge#21.
 - Builds: `build-baseline-perf-*.log`. A/B inputs: `tlb-ab-2026-11-12/`, `jit-ab-2026-11-12/`.
 - PR text: #134, #157, #176, #186 and issue #120 on Leviidev/Henge.
+
+## 7. 2026-12-28 update (iPhone Duo, iOS 27.4, Waves 19 to 35)
+
+All Chickadee runs below used the same iPhone Duo (`iPhone19,4`, A20 Pro, iOS 27.4), 2 vCPUs, 6 GB guest RAM, `HV_EL0_WINDOW=0`, `HV_SWITCH_FLUSH=4`, `HV_SHARED_KEEP=1`, and `HV_SUPERBLOCKS=1` unless noted. Every run was 100% Hot throughout, and CLI runs killed auto-restored guest Safari first (`killall Safari 2>/dev/null`) because Safari previously reopened Speedometer 3.0 in the background and confounded the `w22-sb1-grp1` run (`JSC_MS=475`).
+
+### 7.1 Verified CLI and boot measurements (100% Hot)
+
+| Build / config | Run log | JSC 20M loop (median / min) | 50x `/usr/bin/true` spawn (median / min) | 32 MB `dd` write | Boot to desktop | Panics |
+|---|---|---|---|---|---|---|
+| Wave 22 (`3f645b6`), `HV_SUPERBLOCKS=0` | `w22-sb0` | 630 to 772 ms | n/a | n/a | n/a | 0 |
+| Wave 22 (`3f645b6`), `HV_TLB_BITS=14`, `HV_SUPERBLOCKS=1` | `w22-sb1-cli-203812` | 65 ms / 57 ms | 24.62 ms | 260 to 541 MB/s | ~45 s | 0 |
+| Wave 22 (`3f645b6`), `HV_TLB_BITS=12`, `HV_SUPERBLOCKS=1` | `w22-tlb12-sb1-204341` | 155 ms / 47 ms | 41.22 to 66.28 ms | n/a | missed 45 s | 0 |
+| Waves 23 to 29 (`e540bae`), `HV_TLB_BITS=14`, `HV_SUPERBLOCKS=1` | `w29-tlb14-clean-210316` | **29 ms / 21 ms** (26, 31, 29, 54, 21) | **16.87 ms / 15.91 ms** (16.87, 15.91, 17.97) | **840 MB/s** (0.040 s) | **~45 s** (`t45.jpg`) | 0 |
+| MacBook Neo (`Mac17,5`, A18 Pro) reference | estimate | ~29 ms (est.) | ~1.7 ms (est.) | >1,000 MB/s (est.) | ~15 to 20 s (est.) | 0 |
+
+What moved the numbers in `e540bae`:
+
+- **`HV_SUPERBLOCKS=1` plus Waves 23 to 29** brought tight JS compute (`JSC_MS`) from 630 to 772 ms down to 29 ms median (21 ms min), matching the estimated MacBook Neo baseline even while 100% Hot.
+- **Spawn latency** dropped 31% from 24.62 ms to 16.87 ms median (15.91 ms min), leaving roughly a 9.5x gap to the Neo estimate.
+- **Wave 28 stale hash pruning** cut `HvBlock` hash max chain length from 61 to 9 or 10 and mean walk from 2.2 to 1.7 or 1.8.
+- **Wave 29 `fast_resume` timer fix** cut `fast resume refused/s: timer` from 2,212/s at 500 IRQs/s down to 212 to 430/s at 2,083 to 5,666 IRQs/s.
+- **Waves 23, 25, and 26 zero-NEON/inline sysregs** dropped `MSR TTBR0_EL1`, `MRS CNTV_CTL_EL0`, `DC ZVA`, `TLBI VALE1IS`, and `TLBI RVALE1IS` to 0/s in the full helper, and cut `MSR CNTV_TVAL_EL0` from 3,900/s to 475 to 697/s.
+
+### 7.2 Rejected changes and failures
+
+- **`HV_TLB_BITS=12` (rejected):** in `w22-tlb12-sb1-204341`, light refills jumped 92% (1,153K/s vs 600K/s), spawn slowed roughly 2x (41.22 to 66.28 ms vs 24.62 ms), and JSC median regressed from 65 ms to 155 ms. Keep `HV_TLB_BITS=14` as the default, and test `HV_TLB_BITS=13` (128 KB/table, already built) once Chickadee is free.
+- **Wave 30 L1d `sp_tlb` micro-TLB (`4b573ae` + `e6d4808`, reverted before `main`):** passed single-CPU CI unit tests, then panicked 50 times on 2-vCPU Chickadee (`w30-sptlb-clean-210811`) with `initproc exited (SIGABRT)` and `[kalloc.type4.96]: element modified after free`. Root cause: `hv_tlbi_drop_remote_va_leaf`, `hv_tlbi_drop_remote_range_leaf`, `hv_tlbi_drop_remote_asid`, and `hv_tlb_protect_code_page` did not clear `target->sp_tlb[0..2]`, so a stack page freed and reused by `kalloc` on CPU 1 stayed writable via a stale `sp_tlb` entry on CPU 0.
+
+### 7.3 Translated-code profile (`w22-sb1-prof-204822`, 99,952 samples)
+
+On `3f645b6` with `HV_SUPERBLOCKS=1` and `HV_PROF_IOS=2` (`tools/prof_words.py`):
+
+- **25.7%** software TLB lookup (`19.90%` `ldp x15, x7, [x6, #-16]`, `2.43%` tag sub, `1.87%` slot index, `0.46%` tag check).
+- **~8%** IJC and RET indirect branches (`1.99%` hash, `1.64%` `ijc_salt[0]`, `0.87%` `ret_salt`, `0.69%` bucket `ldp`, `1.02%` `ret x6`, `0.95%` `br x6`).
+- **4.51%** `exit_req` load (measured prior to Wave 23 cache-line isolation).
+- **~3.5%** `SP` address calculation (`1.01%` `add x6, sp, #0`, `0.80%` `sub x6, sp, #0x20`, `0.47%` `sub x6, sp, #0x30`).
+
+### 7.4 Unmeasured waves implemented for next Chickadee A/B
+
+None of Waves 31 to 35 below have Chickadee numbers yet:
+
+- **Wave 31:** per-page `HvRam.code_blocks[pg]` refcount to unprotect recycled code pages on eviction/flush, plus zero-walk early bailout on code-protected writes (`16 to 34K/s` in `w29-tlb14-clean`).
+- **Wave 32:** split `shared_fills[4096]` and `shared_chunks_used[4]` from private `user_fills[4096]` for O(1) `HV_SHARED_KEEP` context switches (`9,660 switches/s` with 2,019 entries each in `w29-tlb14-clean`).
+- **Wave 33:** zero-NEON `hv_fast_slow_mem` in `_hv_slow_thunk` and `core/mmu.c` for page-crossing GPR `LDR`/`STR`/`LDP`/`STP` (`13 to 23K/s` page end plus `12 to 22K/s` second-page `other`), last-15-byte TLB misses, and non-SMC code-page writes (`16 to 34K/s`).
+- **Wave 34:** cross-CPU early chaining in `hv_translate_place`, plus zero-NEON local GICv3 `ICC_IAR0/1`, `ICC_EOIR0/1`, and `CNTV_TVAL/CVAL` clearing `vtimer_level` via an atomic per-CPU GIC spinlock (targeting the top remaining 10 to 13K/s sysreg traps).
+- **Wave 35:** internal forward diamond conditional branch inlining inside superblocks (`try_inline_fwd_branch`), removing chain slots, cold stubs, and duplicate merge-point block translations on `if`/guard diamonds.
+
+### 7.5 Next Chickadee measurements queued
+
+1. Interleaved A/B of clean Waves 23 to 35 against `e540bae` (starting from Normal thermal state where possible, plus sustained Hot runs).
+2. Automated Speedometer 3.0 harness (approve the one-time Safari Automation TCC prompt at `(1460, 710)` so `osascript` reads DOM scores cleanly) against the ~50.4 Neo target.
+3. Paired A/B of `HV_TLB_BITS=13` vs `14`, `HV_STATS=0` vs `10`, `HV_NO_PIC=0` vs `1`, `HV_GROUPS=0` vs `1`, and `cpus 2` vs `4`.
+4. Verify Settings > App Icon switching across Clean, Frosted, and Sidebar on the next Chickadee install.
