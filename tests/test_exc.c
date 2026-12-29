@@ -165,8 +165,69 @@ int main(void) {
         const TestProgram *p = smc_progs[i];
         size_t len = (const char *)p->end - (const char *)p->start + 4;
         memcpy(code, p->start, len);
+        hv_invalidate_code(&m, ADDR(code));
         TestProgram copy = {p->name, NULL, code, code + ((const char *)p->end - (const char *)p->start)};
         if (!run(&copy, &c, 0)) check(p->name, "1 then 2 after patching", c.x[1], 3);
+    }
+
+    /* No-op writes to a code page skip invalidation; real SMC overwrites prune stale hash nodes on publish. */
+    {
+        uint32_t insns[2] = {0xd2800020u, 0xd503201fu}; /* mov x0, #1; nop */
+        memcpy(code, insns, sizeof insns);
+        hv_invalidate_code(&m, ADDR(code));
+        hv_cpu_reset(&c, &m);
+        c.pc = ADDR(code);
+        m.stop_pc = ADDR(code) + 4;
+        hv_run(&c);
+        check("smc_prune", "initial run mov x0, #1", c.x[0], 1);
+        uint64_t smc0 = m.stats.flush_smc;
+        hv_phys_write(&m, ADDR(code), &insns[0], 4); /* identical bytes: no invalidation */
+        check("smc_prune", "identical write skips hv_invalidate_code", m.stats.flush_smc, smc0);
+        for (uint32_t k = 2; k <= 6; k++) {
+            uint32_t nw = 0xd2800000u | (k << 5); /* mov x0, #k */
+            hv_phys_write(&m, ADDR(code), &nw, 4);
+            hv_cpu_reset(&c, &m);
+            c.pc = ADDR(code);
+            m.stop_pc = ADDR(code) + 4;
+            hv_run(&c);
+            check("smc_prune", "patched value matches", c.x[0], k);
+        }
+        uint32_t h = hv_block_hash(ADDR(code), ADDR(code), HV_BLOCK_EL1 | HV_BLOCK_SPX | HV_BLOCK_FPOFF);
+        uint64_t stale_in_bucket = 0;
+        for (HvBlock *b = m.hash[h]; b; b = b->next)
+            if (b->ram && b->ram->page_gen[b->pg] != b->gen) stale_in_bucket++;
+        check("smc_prune", "zero stale blocks left in hash bucket", stale_in_bucket, 0);
+    }
+
+    /* Direct in-block backward branch (self-loop) runs with zero chain slots and exact sum. */
+    {
+        static const uint32_t loop_prog[] = {
+            0x8b010000u, /* add x0, x0, x1 */
+            0xd1000421u, /* sub x1, x1, #1 */
+            0xb5ffffc1u, /* cbnz x1, -8 (back to insn 0) */
+            0xd503201fu, /* nop (stop) */
+        };
+        memcpy(code, loop_prog, sizeof loop_prog);
+        hv_invalidate_code(&m, ADDR(code));
+        int prev_sb = hv_knob[HV_K_SUPERBLOCKS];
+        int prev_hoist = hv_knob[HV_K_HOIST];
+        hv_knob[HV_K_SUPERBLOCKS] = 1;
+        hv_knob[HV_K_HOIST] = 1;
+        hv_flush_blocks(&m);
+        hv_cpu_reset(&c, &m);
+        c.x[0] = 0;
+        c.x[1] = 100;
+        c.pc = ADDR(code);
+        m.stop_pc = ADDR(code) + 12;
+        uint32_t slots0 = m.nslots;
+        uint64_t chained0 = m.stats.chained;
+        hv_run(&c);
+        check("inline_back_branch", "sum 1..100 == 5050", c.x[0], 5050);
+        check("inline_back_branch", "x1 == 0", c.x[1], 0);
+        check("inline_back_branch", "only fall-through slot allocated (0 for back-edge)", m.nslots - slots0, 1);
+        check("inline_back_branch", "zero runtime chains for back-edge", m.stats.chained - chained0, 0);
+        hv_knob[HV_K_SUPERBLOCKS] = prev_sb;
+        hv_knob[HV_K_HOIST] = prev_hoist;
     }
 
     printf("%d checks, %d failures\n", checks, failures);

@@ -578,9 +578,6 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
     if (r && pa + len - r->pa <= r->size) {
         if (r->readonly) return 0; /* ROM: writes are ignored */
         uint64_t off = pa - r->pa;
-        uint64_t first = off >> HV_TLB_PAGE_BITS, last = (off + len - 1) >> HV_TLB_PAGE_BITS;
-        for (uint64_t pg = first; pg <= last; pg++)
-            if (r->code_pages[pg]) hv_invalidate_code(m, r->pa + (pg << HV_TLB_PAGE_BITS)); /* a write to code */
         if (m->watch_pa && m->watch_pa - pa < len) {
             uint64_t v = 0;
             memcpy(&v, (const uint8_t *)buf + (m->watch_pa - pa), len - (m->watch_pa - pa) < 8 ? len - (m->watch_pa - pa) : 8);
@@ -588,7 +585,27 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
                     (unsigned long long)m->watch_pa, (unsigned long long)v, len, (unsigned long long)pa,
                     (unsigned long long)m->access_pc);
         }
-        memcpy(r->host + off, buf, len);
+        uint64_t first = off >> HV_TLB_PAGE_BITS, last = (off + len - 1) >> HV_TLB_PAGE_BITS;
+        if (first == last && !__atomic_load_n(&r->code_pages[first], __ATOMIC_ACQUIRE)) {
+            memcpy(r->host + off, buf, len);
+            return 0;
+        }
+        const uint8_t *src = buf;
+        for (uint64_t pg = first; pg <= last; pg++) {
+            uint64_t pg_lo = pg << HV_TLB_PAGE_BITS, pg_hi = pg_lo + (1ull << HV_TLB_PAGE_BITS);
+            uint64_t seg_lo = off > pg_lo ? off : pg_lo;
+            uint64_t seg_hi = off + len < pg_hi ? off + len : pg_hi;
+            size_t seg_len = (size_t)(seg_hi - seg_lo);
+            const uint8_t *seg_src = src + (seg_lo - off);
+            if (!__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) {
+                memcpy(r->host + seg_lo, seg_src, seg_len);
+                continue;
+            }
+            /* Skip code invalidation when the written bytes match existing guest RAM. */
+            if (memcmp(r->host + seg_lo, seg_src, seg_len) == 0) continue;
+            hv_invalidate_code(m, r->pa + pg_lo);
+            memcpy(r->host + seg_lo, seg_src, seg_len);
+        }
         return 0;
     }
     HvMmio *d = hv_mmio_lookup(m, pa);

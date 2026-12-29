@@ -123,6 +123,26 @@ static void block_dump(const HvBlock *b, const uint32_t *code) {
     pthread_mutex_unlock(&mu);
 }
 
+static HvBlock *find_and_prune(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, uint32_t flags, uint32_t gen) {
+    /* Runs under tr_mu. Bypassing stale blocks without mutating their ->next pointer is safe for
+       concurrent lock-free readers because HvBlock storage is never reclaimed until a stop-the-world flush. */
+    HvBlock *found = NULL;
+    HvBlock **pp = &m->hash[h];
+    HvBlock *cur = *pp;
+    while (cur) {
+        HvBlock *next = cur->next;
+        if (cur->ram && __atomic_load_n(&cur->ram->page_gen[cur->pg], __ATOMIC_ACQUIRE) != cur->gen) {
+            __atomic_store_n(pp, next, __ATOMIC_RELEASE);
+            cur = next;
+            continue;
+        }
+        if (!found && cur->va == va && cur->pa == pa && cur->flags == flags && cur->gen == gen) found = cur;
+        pp = &cur->next;
+        cur = next;
+    }
+    return found;
+}
+
 static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, const uint32_t *code, uint32_t avail) {
     HvMachine *m = cpu->m;
     uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
@@ -182,7 +202,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
             m->stats.tr_wait_ticks += mach_absolute_time() - w0;
         }
     }
-    b = find(m, h, va, pa, flags, gen); /* another CPU may have just made it: ours is dropped (its space stays used until a flush) */
+    b = find_and_prune(m, h, va, pa, flags, gen); /* another CPU may have just made it; also unlink stale SMC blocks in bucket h */
     if (b) {
         pthread_mutex_unlock(&m->tr_mu);
         jc[j].va = va, jc[j].b = b;
@@ -288,7 +308,16 @@ static void *fast_resume(HvCpu *cpu) {
         return NULL;
     }
     if ((p->irq_line && !(cpu->daif & HV_PSTATE_I)) || (p->fiq_line && !(cpu->daif & HV_PSTATE_F))) { if (m->stats_interval) m->stats.fr_fail[2]++; return NULL; }
-    if (cpu->timer_due && mach_absolute_time() >= cpu->timer_due) { if (m->stats_interval) m->stats.fr_fail[3]++; return NULL; }
+    if (cpu->timer_due && mach_absolute_time() >= cpu->timer_due) {
+        if ((cpu->daif & HV_PSTATE_I) && (cpu->daif & HV_PSTATE_F)) {
+            /* Both IRQ and FIQ are masked, so a timer tick cannot interrupt this CPU yet. */
+        } else {
+            /* Force run_loop to service m->tick immediately instead of waiting for since_tick == 64. */
+            __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_RELAXED);
+            if (m->stats_interval) m->stats.fr_fail[3]++;
+            return NULL;
+        }
+    }
     uint32_t flags = block_flags(cpu);
     int kernel = flags & HV_BLOCK_EL1;
     uint64_t va = cpu->pc;
