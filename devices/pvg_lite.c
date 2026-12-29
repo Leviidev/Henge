@@ -90,6 +90,7 @@ struct HvPvgLite {
     int metal_tried;
     uint32_t stamps_pending; /* channels Metal finished, for the next poll */
     uint64_t vblanks;        /* refresh events sent (HV_PVG_VBLANK) */
+    pthread_mutex_t pvg_mu;  /* recursive self-lock decoupling PVG MMIO/polling from global m->dev_mu */
 };
 
 /* What the guest's GetDeviceInfo asks for: key, value pairs, as the framework
@@ -733,6 +734,9 @@ static void vblank(HvPvgLite *p) {
 
 void hv_pvg_lite_poll(HvPvgLite *p) {
     if (!p) return;
+    HvCpu *me = hv_self;
+    int parked = hv_cpu_park_if_active(me);
+    pthread_mutex_lock(&p->pvg_mu);
     vblank(p);
     uint32_t chans = p->chan_pending;
     if (chans) {
@@ -741,11 +745,16 @@ void hv_pvg_lite_poll(HvPvgLite *p) {
             if (chans & (1u << ch)) do_channel(p, ch);
         if (__atomic_load_n(&p->status, __ATOMIC_ACQUIRE)) hv_gicv3_pend(p->gic, p->gfx_irq);
     }
+    pthread_mutex_unlock(&p->pvg_mu);
+    if (parked) hv_cpu_unpark(me);
 }
 
 static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
     HvPvgLite *p = opaque;
     uint64_t v = 0;
+    HvCpu *me = (off == 0x100c) ? hv_self : NULL;
+    int parked = me ? hv_cpu_park_if_active(me) : 0;
+    pthread_mutex_lock(&p->pvg_mu);
     switch (off) {
     case 0x100c:
         do_root(p); /* the driver spins on this waiting for ring space */
@@ -759,6 +768,8 @@ static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
         if (off >= 0x1000 && off < 0x2000) v = p->regs[(off - 0x1000) / 4];
         break;
     }
+    pthread_mutex_unlock(&p->pvg_mu);
+    if (parked) hv_cpu_unpark(me);
     (void)size;
     return v;
 }
@@ -766,6 +777,9 @@ static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
 static void gfx_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvPvgLite *p = opaque;
     (void)size;
+    HvCpu *me = (off == 0x1008 || off == 0x1020) ? hv_self : NULL;
+    int parked = me ? hv_cpu_park_if_active(me) : 0;
+    pthread_mutex_lock(&p->pvg_mu);
     if (off >= 0x1000 && off < 0x2000) p->regs[(off - 0x1000) / 4] = (uint32_t)v;
     /* Doorbells are answered here, on the CPU that rang: no waiting for CPU 0 to come by. */
     if (off == 0x1008) {
@@ -777,25 +791,41 @@ static void gfx_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     } else if (p->log && off != 0x1020) {
         fprintf(stderr, "hengevm: pvg-lite: write +%llx = %llx\n", (unsigned long long)off, (unsigned long long)v);
     }
-    if (off == 0x1220 && p->metal) hv_pvg_metal_cursor_moved(p->metal); /* the display's doorbell: the pointer moved */
+    HvPvgMetal *metal = (off == 0x1220) ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
+    pthread_mutex_unlock(&p->pvg_mu);
+    if (parked) hv_cpu_unpark(me);
+    if (metal) hv_pvg_metal_cursor_moved(metal); /* the display's doorbell: the pointer moved */
 }
 
 static uint64_t iosfc_read(void *opaque, uint64_t off, unsigned size) {
     HvPvgLite *p = opaque;
     (void)size;
     if (off == 0x1028) return 1;
-    return off >= 0x1000 && off < 0x1040 ? p->io_regs[(off - 0x1000) / 8] : 0;
+    pthread_mutex_lock(&p->pvg_mu);
+    uint64_t v = off >= 0x1000 && off < 0x1040 ? p->io_regs[(off - 0x1000) / 8] : 0;
+    pthread_mutex_unlock(&p->pvg_mu);
+    return v;
 }
 
 static void iosfc_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvPvgLite *p = opaque;
     (void)size;
+    HvCpu *me = (off == 0x1018) ? hv_self : NULL;
+    int parked = me ? hv_cpu_park_if_active(me) : 0;
+    pthread_mutex_lock(&p->pvg_mu);
     if (off >= 0x1000 && off < 0x1040) p->io_regs[(off - 0x1000) / 8] = v;
     if (off == 0x1018) do_mapper(p);
+    pthread_mutex_unlock(&p->pvg_mu);
+    if (parked) hv_cpu_unpark(me);
 }
 
 HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq) {
     HvPvgLite *p = calloc(1, sizeof *p);
+    pthread_mutexattr_t pa;
+    pthread_mutexattr_init(&pa);
+    pthread_mutexattr_settype(&pa, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&p->pvg_mu, &pa);
+    pthread_mutexattr_destroy(&pa);
     p->layer_lock = OS_UNFAIR_LOCK_INIT;
     atomic_init(&p->metal, NULL);
     p->m = m;
@@ -805,7 +835,9 @@ HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_
     p->log = getenv("HV_PVG_LITE_LOG") != NULL;
     p->tally = getenv("HV_PVG_TALLY") != NULL;
     hv_machine_add_mmio(m, gfx_pa, 0x10000, p, gfx_read, gfx_write, "gfx");
+    m->mmio[m->nmmio - 1].self_locked = 1;
     hv_machine_add_mmio(m, iosfc_pa, 0x10000, p, iosfc_read, iosfc_write, "iosurface");
+    m->mmio[m->nmmio - 1].self_locked = 1;
     return p;
 }
 
@@ -813,6 +845,7 @@ void hv_pvg_lite_destroy(HvPvgLite *p) {
     if (!p) return;
     hv_pvg_metal_destroy(atomic_exchange(&p->metal, NULL));
     if (p->layer) CFRelease(p->layer);
+    pthread_mutex_destroy(&p->pvg_mu);
     free(p);
 }
 

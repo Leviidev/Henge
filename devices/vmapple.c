@@ -225,7 +225,6 @@ static uint64_t tick_locked(HvMachine *m, HvCpu *cpu) {
     if (cpu->index != 0) return deadline; /* the others only have their own timers to look after */
     hv_pl031_tick(b->rtc);
     if (b->poll) b->poll();
-    hv_pvg_lite_poll(b->pvg);
     hv_virtio_blk_poll(b->root_blk);
     hv_virtio_blk_poll(b->aux_blk);
     hv_xhci_poll(b->usb);
@@ -244,6 +243,8 @@ static uint64_t tick(HvMachine *m, HvCpu *cpu) {
     hv_dev_lock(m);
     uint64_t deadline = tick_locked(m, cpu);
     hv_dev_unlock(m);
+    /* PVG is self-locked (pvg_mu) and may compile Metal pipelines: poll outside m->dev_mu so peer vCPUs never stall on device_lock. */
+    hv_pvg_lite_poll(((HvVmapple *)m->tick_opaque)->pvg);
     return deadline;
 }
 

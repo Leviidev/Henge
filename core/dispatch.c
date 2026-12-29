@@ -81,6 +81,18 @@ static void unpark(HvCpu *cpu) {
     hv_cpu_process_requests(cpu); /* what came in while it was parked */
 }
 
+int hv_cpu_park_if_active(HvCpu *cpu) {
+    if (!cpu || !cpu->pc_state || !cpu->m || cpu->m->big_lock_on) return 0;
+    if (!__atomic_load_n(&cpu->pc_state->active, __ATOMIC_RELAXED)) return 0;
+    park(cpu);
+    return 1;
+}
+
+void hv_cpu_unpark(HvCpu *cpu) {
+    if (!cpu || !cpu->pc_state || !cpu->m) return;
+    unpark(cpu);
+}
+
 static uint32_t block_flags(HvCpu *cpu) {
     uint32_t flags = cpu->el ? HV_BLOCK_EL1 : 0;
     if (cpu->el && cpu->spsel) flags |= HV_BLOCK_SPX;
