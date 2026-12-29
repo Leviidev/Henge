@@ -1996,8 +1996,11 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
     if (e->nogroup || e->slow_mem) return;
     int cur[32];
     int64_t delta[32];
-    for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
-#define KILL(r) (cur[(r) & 31] = -1)
+    int alias_id[32], next_alias = 32;
+    int64_t alias_off[32];
+    for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0, alias_id[r] = r, alias_off[r] = 0;
+#define KILL(r) (cur[(r) & 31] = -1, alias_id[(r) & 31] = next_alias++, alias_off[(r) & 31] = 0)
+#define RESET_ALIASES() do { for (int _ar = 0; _ar < 32; _ar++) alias_id[_ar] = next_alias++, alias_off[_ar] = 0; } while (0)
     for (uint32_t i = 0; i < max && i < HV_MAX_BLOCK_INSNS; i++) {
         uint32_t insn = code[i];
         uint64_t pc = va + 4ull * i;
@@ -2011,6 +2014,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                        ((insn & 0xff000000) != 0x54000000 || (insn & 0xf) < 14);
             if (!superblocks() || !cond || ((pc + 4) & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != e->page || i + 1 >= 48)
                 break;
+            RESET_ALIASES();
             for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
             continue;
         }
@@ -2021,18 +2025,43 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
             int rd = insn & 31;
             if (rd == 31 && !(fields & HV_FIELD_RD_SP)) continue;
             /* 64-bit ADD/SUB Xd, Xn, #imm (including SP adjustments and frame-pointer MOV X29, SP):
-               keep Xd in Xn's group with updated offset delta. */
+               keep Xd in Xn's group and pre-first-load alias equivalence class with updated offset. */
             if ((insn & 0xbf800000u) == 0x91000000u) {
                 int rn = (insn >> 5) & 31;
+                int64_t imm = (int64_t)((insn >> 10) & 0xfff) << (((insn >> 22) & 1) ? 12 : 0);
+                if ((insn >> 30) & 1) imm = -imm;
+                int aid = alias_id[rn];
+                int64_t aoff = alias_off[rn] + imm;
                 if (cur[rn] >= 0) {
-                    int64_t imm = (int64_t)((insn >> 10) & 0xfff) << (((insn >> 22) & 1) ? 12 : 0);
-                    if ((insn >> 30) & 1) imm = -imm;
                     int64_t next_d = delta[rn] + imm;
                     if (next_d >= -GROUP_SPAN && next_d <= GROUP_SPAN) {
                         cur[rd] = cur[rn];
                         delta[rd] = next_d;
+                        alias_id[rd] = aid;
+                        alias_off[rd] = aoff;
                         continue;
                     }
+                }
+                cur[rd] = -1;
+                alias_id[rd] = aid;
+                alias_off[rd] = aoff;
+                continue;
+            }
+            /* 64-bit MOV Xd, Xm (ORR Xd, XZR, Xm): keep Xd in Xm's group and pre-first-load alias class. */
+            if ((insn & 0xffe0ffe0u) == 0xaa0003e0u) {
+                int rm = (insn >> 16) & 31;
+                if (rm < 31) {
+                    int aid = alias_id[rm];
+                    int64_t aoff = alias_off[rm];
+                    if (cur[rm] >= 0) {
+                        cur[rd] = cur[rm];
+                        delta[rd] = delta[rm];
+                    } else {
+                        cur[rd] = -1;
+                    }
+                    alias_id[rd] = aid;
+                    alias_off[rd] = aoff;
+                    continue;
                 }
             }
             KILL(rd);
@@ -2079,10 +2108,22 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                 e->grp[e->ngrp++] = (Group){.lo = (int32_t)off, .hi = (int32_t)(off + op.bytes), .store = op.store,
                                             .base = (uint8_t)b, .first = (uint16_t)i, .last = (uint16_t)i};
                 e->gid[i] = (int8_t)cur[b], e->grole[i] = 1, e->goff[i] = (int32_t)off;
+                /* Propagate this new group to pre-first-load aliases (e.g. mov x19, x0 or add x29, sp, #imm). */
+                for (int j = 0; j < 32; j++) {
+                    if (j == b || cur[j] >= 0 || alias_id[j] != alias_id[b]) continue;
+                    int64_t ad = alias_off[j] - alias_off[b];
+                    if (ad >= -GROUP_SPAN && ad <= GROUP_SPAN) {
+                        cur[j] = cur[b];
+                        delta[j] = ad;
+                    }
+                }
             } else if (!g) {
                 cur[b] = -1;
             }
-            if (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST) delta[b] += op.imm;
+            if (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST) {
+                delta[b] += op.imm;
+                alias_off[b] += op.imm;
+            }
             if (op.load && !op.vec) {
                 KILL(op.rt);
                 if (op.kind == HV_MEM_PAIR) KILL(op.rt2);
@@ -2095,6 +2136,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         if (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST || op.mode == HV_ADDR_REG) KILL(op.rn);
         if (op.kind == HV_MEM_VEC_MULTI || op.kind == HV_MEM_VEC_SINGLE) KILL(op.rn);
     }
+#undef RESET_ALIASES
 #undef KILL
     /* A group needs a second access. Determine whether x15 can ever be clobbered before g->last;
        if not, role 1 keeps the host base pinned in x15 for the whole stretch and skips gaddend. */
