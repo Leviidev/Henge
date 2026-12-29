@@ -709,6 +709,7 @@ static int looks_like_tree(const uint8_t *b, uint64_t avail) {
 static void find_boot_args_tree(void) {
     if (have_final) return;
     for (uint64_t off = 0; off + 0x1000 <= ram_size; off += 0x4000) {
+        if (!active) return;
         const uint64_t *q = (const uint64_t *)(ram + off);
         const uint16_t *h = (const uint16_t *)(ram + off);
         if (h[0] < 2 || h[0] > 3 || h[1] < 1 || h[1] > 3) continue; /* revision, version */
@@ -847,6 +848,22 @@ static int patch_fdt_containing(uint64_t hoff) {
    is already the chosen one, while its serial, board serial, model number and UUID are still the
    firmware's. Every one of those trees has a serial-number property, so its name anchors the tree
    even when no stock string is left. */
+/* Chunked memmem across guest RAM: checks active every 4 MB so hv_dt_fixup_signal_stop /
+   hv_dt_fixup_join never stall for tens of seconds waiting for a single 6 GB memmem pass. */
+static const uint8_t *scan_memmem(uint64_t pos, uint64_t end, const void *needle, size_t nlen) {
+    const uint64_t step = 4ull << 20;
+    while (pos + nlen <= end) {
+        if (!atomic_load(&active)) return NULL;
+        uint64_t len = end - pos;
+        if (len > step) len = step;
+        const uint8_t *hit = memmem(ram + pos, (size_t)len, needle, nlen);
+        if (hit) return hit;
+        if (pos + len >= end) break;
+        pos += len - (nlen - 1);
+    }
+    return NULL;
+}
+
 static void find_by_property(void) {
     double t = now();
     if (t - property_scan_at < 1) return; /* the scan repeats; this need not run on each pass */
@@ -859,8 +876,8 @@ static void find_by_property(void) {
        firmware's eight-character serial and stock target-type written in afterwards
        (Sonoma's garbled serial; macOS 27's VirtualMac2,1 model identifier). Copies
        already tracked or held need no search, so their hits are skipped. */
-    while (pos + sizeof marker <= ram_size && hits < 64) {
-        const uint8_t *hit = memmem(ram + pos, ram_size - pos, marker, sizeof marker);
+    while (pos + sizeof marker <= ram_size && hits < 64 && atomic_load(&active)) {
+        const uint8_t *hit = scan_memmem(pos, ram_size, marker, sizeof marker);
         if (!hit) break;
         uint64_t hoff = (uint64_t)(hit - ram);
         pos = hoff + sizeof marker;
@@ -887,8 +904,8 @@ static void find_by_string(void) {
     size_t nlen = strlen(STOCK_NAME) + 1; /* the property value, NUL included */
     uint64_t pos = 0;
     int hits = 0;
-    while (pos + nlen <= ram_size) {
-        const uint8_t *hit = memmem(ram + pos, ram_size - pos, STOCK_NAME, nlen);
+    while (pos + nlen <= ram_size && atomic_load(&active)) {
+        const uint8_t *hit = scan_memmem(pos, ram_size, STOCK_NAME, nlen);
         if (!hit) break;
         uint64_t hoff = (uint64_t)(hit - ram);
         string_hits++;
@@ -950,6 +967,7 @@ static void scan_pass(void) {
     }
     /* Page-aligned trees anywhere in RAM: iBoot may load the tree high. */
     for (uint64_t off = 0; off + 40 <= ram_size; off += 0x1000) {
+        if (!active) return;
         const uint8_t *b = ram + off;
         if (b[0] != 0xd0 || b[1] != 0x0d || b[2] != 0xfe || b[3] != 0xed) continue;
         magic_seen++;
@@ -967,11 +985,12 @@ static void scan_pass(void) {
     /* Finer: iBoot's heap allocations are 16-byte aligned, not always page-aligned. */
     uint64_t limit = ram_size < SCAN_WINDOW ? ram_size : SCAN_WINDOW;
     for (uint64_t off = 0; off + 40 <= limit; off += 16) {
+        if ((off & 0xffff) == 0 && !active) return;
         const uint8_t *b = ram + off;
         if (b[0] == 0xd0 && b[1] == 0x0d && b[2] == 0xfe && b[3] == 0xed) consider(off, limit - off);
     }
-    find_boot_args_tree();
-    find_by_string();
+    if (active) find_boot_args_tree();
+    if (active) find_by_string();
 }
 
 void hv_dt_fixup_poll(void) {
@@ -996,34 +1015,60 @@ void hv_dt_fixup_poll(void) {
     scan_pass();
 }
 
+static _Atomic int stop_log_pending;
+
+static void log_scan_stopped(void) {
+    fprintf(stderr, "hengevm: device tree: scan stopped after %llu passes (%llu tree magic seen, %llu valid, %llu name strings); %d string%s rewritten%s\n",
+            (unsigned long long)passes, (unsigned long long)magic_seen, (unsigned long long)magic_valid,
+            (unsigned long long)string_hits, total_changed, total_changed == 1 ? "" : "s",
+            total_changed ? "" : ", the guest keeps its own name");
+}
+
 static void *scan_thread(void *arg) {
     (void)arg;
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
     while (atomic_load(&active)) {
         hv_dt_fixup_poll();
-        usleep(1000);
+        if (!atomic_load(&active)) break;
+        usleep(10000);
     }
+    if (atomic_exchange(&stop_log_pending, 0)) log_scan_stopped();
     return NULL;
 }
 
 void hv_dt_fixup_run(void) {
     if (scan_running || !atomic_load(&active)) return;
+    atomic_store(&stop_log_pending, 0);
     if (pthread_create(&scan_tid, NULL, scan_thread, NULL) == 0) scan_running = 1;
 }
 
 /* Stop and wait: the RAM the thread reads is about to go. */
 void hv_dt_fixup_join(void) {
-    atomic_store(&active, 0); /* quietly: the thread checks it between steps, so it leaves within one */
+    atomic_store(&active, 0); /* quietly: the thread checks it between 4 MB chunks, so it leaves within ~1 ms */
     if (!scan_running) return;
     if (!pthread_equal(scan_tid, pthread_self())) pthread_join(scan_tid, NULL);
     scan_running = 0;
 }
 
+void hv_dt_fixup_signal_stop(void) {
+    if (scan_running) atomic_store(&stop_log_pending, 1);
+    int was_active = atomic_exchange(&active, 0);
+    if (!was_active) {
+        atomic_store(&stop_log_pending, 0);
+        return;
+    }
+    if (!scan_running) {
+        atomic_store(&stop_log_pending, 0);
+        log_scan_stopped();
+    }
+}
+
 void hv_dt_fixup_stop(void) {
     int was_active = atomic_exchange(&active, 0);
+    atomic_store(&stop_log_pending, 0);
     hv_dt_fixup_join();
     if (!was_active) return;
-    fprintf(stderr, "hengevm: device tree: scan stopped after %llu passes (%llu tree magic seen, %llu valid, %llu name strings); %d string%s rewritten%s\n",
-            (unsigned long long)passes, (unsigned long long)magic_seen, (unsigned long long)magic_valid,
-            (unsigned long long)string_hits, total_changed, total_changed == 1 ? "" : "s",
-            total_changed ? "" : ", the guest keeps its own name");
+    log_scan_stopped();
 }

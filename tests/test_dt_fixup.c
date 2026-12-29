@@ -698,6 +698,21 @@ static void test_scan_thread_lifetime(void) {
     hv_dt_fixup_stop(); /* the GPU-drew path: does not wait */
     hv_dt_fixup_join();
     hv_dt_fixup_join(); /* twice is harmless */
+    /* Signal-stop (non-blocking vCPU path) + chunk-boundary 4 MB overlap check. */
+    uint64_t big_sz = (4ull << 20) + 65536;
+    uint8_t *big = calloc(1, big_sz);
+    CHECK(big != NULL);
+    if (big) {
+        static const char stock[] = "Apple Virtual Machine 1";
+        memcpy(big + (4ull << 20) - 5, stock, sizeof stock);
+        CHECK(hv_dt_fixup_start(big, big_sz, 0, "iPhone 17 Pro", NULL) == 1);
+        hv_dt_fixup_poll();
+        CHECK(strcmp((char *)(big + (4ull << 20) - 5), "iPhone 17 Pro") == 0);
+        hv_dt_fixup_run();
+        hv_dt_fixup_signal_stop();
+        hv_dt_fixup_join();
+        free(big);
+    }
     free(ram2);
 }
 
