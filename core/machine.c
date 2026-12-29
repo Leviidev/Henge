@@ -211,6 +211,17 @@ void hv_cpu_ack_wake(HvCpu *cpu) {
     if (cpu->pc_state) ack_wake(cpu->pc_state);
 }
 
+void hv_kicker_wake(HvMachine *m) {
+    if (!m) return;
+    __atomic_add_fetch(&m->kicker_wake_seq, 1u, __ATOMIC_SEQ_CST);
+    __ulock_wake(HV_UL_COMPARE_AND_WAIT | HV_ULF_WAKE_ALL | HV_ULF_NO_ERRNO, &m->kicker_wake_seq, 0);
+}
+
+void hv_kicker_wait(HvMachine *m, uint32_t seq, uint32_t timeout_us) {
+    if (!m || !timeout_us) return;
+    __ulock_wait(HV_UL_COMPARE_AND_WAIT | HV_ULF_NO_ERRNO, &m->kicker_wake_seq, seq, timeout_us);
+}
+
 void hv_cpu_process_requests(HvCpu *cpu) {
     HvPerCpu *p = cpu->pc_state;
     uint64_t seq = __atomic_load_n(&p->req_seq, __ATOMIC_ACQUIRE);
@@ -528,8 +539,13 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
         }
     }
     m->stats.reset_why[4]++;
-    /* Make a running chain leave (chains stay patched: see chain() in dispatch.c). */
-    hv_machine_kick_all(m);
+    /* Skip self-kick when hv_self is not executing in the modified page;
+       other CPUs were already kicked by hv_cpu_post / hv_cpu_post_ijc_page above. */
+    if (!hv_self || v == ~0ull || v == 1 ||
+        ((hv_self->pc & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == (v & ~((1ull << HV_TLB_PAGE_BITS) - 1)))) {
+        if (hv_self) hv_cpu_kick(hv_self);
+        else hv_machine_kick_all(m);
+    }
 }
 
 void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t len) {
@@ -578,9 +594,6 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
     if (r && pa + len - r->pa <= r->size) {
         if (r->readonly) return 0; /* ROM: writes are ignored */
         uint64_t off = pa - r->pa;
-        uint64_t first = off >> HV_TLB_PAGE_BITS, last = (off + len - 1) >> HV_TLB_PAGE_BITS;
-        for (uint64_t pg = first; pg <= last; pg++)
-            if (r->code_pages[pg]) hv_invalidate_code(m, r->pa + (pg << HV_TLB_PAGE_BITS)); /* a write to code */
         if (m->watch_pa && m->watch_pa - pa < len) {
             uint64_t v = 0;
             memcpy(&v, (const uint8_t *)buf + (m->watch_pa - pa), len - (m->watch_pa - pa) < 8 ? len - (m->watch_pa - pa) : 8);
@@ -588,7 +601,27 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
                     (unsigned long long)m->watch_pa, (unsigned long long)v, len, (unsigned long long)pa,
                     (unsigned long long)m->access_pc);
         }
-        memcpy(r->host + off, buf, len);
+        uint64_t first = off >> HV_TLB_PAGE_BITS, last = (off + len - 1) >> HV_TLB_PAGE_BITS;
+        if (first == last && !__atomic_load_n(&r->code_pages[first], __ATOMIC_ACQUIRE)) {
+            memcpy(r->host + off, buf, len);
+            return 0;
+        }
+        const uint8_t *src = buf;
+        for (uint64_t pg = first; pg <= last; pg++) {
+            uint64_t pg_lo = pg << HV_TLB_PAGE_BITS, pg_hi = pg_lo + (1ull << HV_TLB_PAGE_BITS);
+            uint64_t seg_lo = off > pg_lo ? off : pg_lo;
+            uint64_t seg_hi = off + len < pg_hi ? off + len : pg_hi;
+            size_t seg_len = (size_t)(seg_hi - seg_lo);
+            const uint8_t *seg_src = src + (seg_lo - off);
+            if (!__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) {
+                memcpy(r->host + seg_lo, seg_src, seg_len);
+                continue;
+            }
+            /* Skip code invalidation when the written bytes match existing guest RAM. */
+            if (memcmp(r->host + seg_lo, seg_src, seg_len) == 0) continue;
+            hv_invalidate_code(m, r->pa + pg_lo);
+            memcpy(r->host + seg_lo, seg_src, seg_len);
+        }
         return 0;
     }
     HvMmio *d = hv_mmio_lookup(m, pa);
