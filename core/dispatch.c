@@ -209,6 +209,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     b->next = m->hash[h];
     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&m->tr_mu);
+    jc[j].va = va, jc[j].b = b;
     return b;
 flush_unlocked:
     pthread_mutex_lock(&m->tr_mu);
