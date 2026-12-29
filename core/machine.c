@@ -2,6 +2,7 @@
 
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <pthread/qos.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -33,6 +34,7 @@ static void knobs_init(void) {
        entries stale, not just the incoming one's). It was worth ~3% on a process-spawn loop; not worth guest memory. */
     if (!getenv("HV_IJC_PAGES")) hv_knob[HV_K_IJCPAGES] = 1;
     if (!getenv("HV_DNS_PROXY")) hv_knob[HV_K_DNSPROXY] = 1;
+    if (!getenv("HV_RANGE_DROP")) hv_knob[HV_K_RANGEDROP] = 256;
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
@@ -103,6 +105,8 @@ static int init_rest(HvMachine *m) {
        costs ~13% of the code (Mac 2026-11-09: 296-300 against 259-261 bytes a block), and the phone's code cache
        fills every 40-60 s: worth a phone A/B (HV_RECHECK 0 vs 1 over a login), not a Mac one (~7K such accesses/s). */
     hv_knob[HV_K_RECHECK] = getenv("HV_RECHECK") ? atoi(getenv("HV_RECHECK")) : 1;
+    /* Single-pass remote range TLBI drops up to 256 pages, avoiding per-page stash rescans and synchronous ack waits. */
+    hv_knob[HV_K_RANGEDROP] = getenv("HV_RANGE_DROP") ? atoi(getenv("HV_RANGE_DROP")) : 256;
     /* As many blocks as the region holds (a block is at least ~160 bytes of
        code), so the region filling, not this table, is what flushes; two
        chainable exits each at most. Untouched entries cost nothing. */
@@ -251,6 +255,8 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
         ack_wake(s);
     }
     int sleep = hv_knob[HV_K_SYNCWAIT], probed = !t0, probed_long = !t0;
+    pthread_override_t ov = NULL;
+    int ov_tried = 0;
     if (s) __atomic_store_n(&s->phase, HV_PHASE_SYNC, __ATOMIC_RELAXED);
     for (uint32_t spins = 0;; spins++) {
         uint64_t ack = __atomic_load_n(&t->ack_seq, __ATOMIC_ACQUIRE);
@@ -274,15 +280,21 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
         if (!__atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST)) break; /* parked: it does the work before it runs again */
         if (self) hv_cpu_process_requests(self);
         if (sleep && spins >= 64) {
+            if (!ov_tried) {
+                ov_tried = 1;
+                pthread_t tp = __atomic_load_n(&t->pthread, __ATOMIC_ACQUIRE);
+                if (tp) ov = pthread_override_qos_class_start_np(tp, QOS_CLASS_USER_INTERACTIVE, 0);
+            }
             __atomic_add_fetch(&t->ack_waiters, 1, __ATOMIC_SEQ_CST);
-            /* Asleep until ack_seq's low word moves or 100 us pass (a missed wake costs no more than that). */
+            /* Asleep until ack_seq's low word moves or 2000 us pass (ack_wake wakes immediately). */
             if (__atomic_load_n(&t->ack_seq, __ATOMIC_SEQ_CST) == ack && __atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST))
-                __ulock_wait(HV_UL_COMPARE_AND_WAIT | HV_ULF_NO_ERRNO, &t->ack_seq, (uint32_t)ack, 100);
+                __ulock_wait(HV_UL_COMPARE_AND_WAIT | HV_ULF_NO_ERRNO, &t->ack_seq, (uint32_t)ack, 2000);
             __atomic_sub_fetch(&t->ack_waiters, 1, __ATOMIC_SEQ_CST);
         } else if (spins > 200) {
             sched_yield();
         }
     }
+    if (ov) pthread_override_qos_class_end_np(ov);
     if (s) {
         __atomic_store_n(&s->tlb_live, 1, __ATOMIC_SEQ_CST);
         hv_cpu_process_requests(self); /* anything that came in while we were not live */
@@ -541,9 +553,21 @@ void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t len) {
 }
 
 HvMmio *hv_mmio_lookup(HvMachine *m, uint64_t pa) {
+    HvCpu *c = hv_self;
+    HvPerCpu *p = (c && c->m == m) ? c->pc_state : NULL;
+    if (p) {
+        uint32_t idx = p->last_mmio;
+        if (idx < (uint32_t)m->nmmio) {
+            HvMmio *d = &m->mmio[idx];
+            if (pa - d->pa < d->size) return d;
+        }
+    }
     for (int i = 0; i < m->nmmio; i++) {
         HvMmio *d = &m->mmio[i];
-        if (pa - d->pa < d->size) return d;
+        if (pa - d->pa < d->size) {
+            if (p) p->last_mmio = (uint32_t)i;
+            return d;
+        }
     }
     return NULL;
 }

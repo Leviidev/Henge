@@ -33,12 +33,41 @@ static HvAesKey builtin(uint32_t sel) {
     return k;
 }
 
+static inline void aes_lock(HvAes *a) {
+    while (__atomic_exchange_n(&a->lock, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&a->lock, __ATOMIC_RELAXED)) __asm__ volatile("yield");
+}
+
+static inline void aes_unlock(HvAes *a) {
+    __atomic_store_n(&a->lock, 0, __ATOMIC_RELEASE);
+}
+
 static void update_irq(HvAes *a) {
-    hv_gicv3_set_irq(a->gic, a->intid, (a->irq_status & a->irq_enable) != 0);
+    uint8_t level = (a->irq_status & a->irq_enable) != 0;
+    if (level == a->irq_line) return;
+    a->irq_line = level;
+    hv_gicv3_set_irq(a->gic, a->intid, level);
 }
 
 static int has_payload(HvAes *a, uint32_t words) {
     return a->fifo_idx >= words + 1;
+}
+
+static void drop_cryptors(HvAes *a, uint32_t ctx) {
+    for (int enc = 0; enc < 2; enc++)
+        for (int cbc = 0; cbc < 2; cbc++)
+            if (a->cryptor[ctx][enc][cbc]) {
+                CCCryptorRelease((CCCryptorRef)a->cryptor[ctx][enc][cbc]);
+                a->cryptor[ctx][enc][cbc] = NULL;
+            }
+}
+
+void hv_aes_free(HvAes *a) {
+    if (!a) return;
+    drop_cryptors(a, 0);
+    drop_cryptors(a, 1);
+    free(a->scratch);
+    free(a);
 }
 
 static int cmd_key(HvAes *a) {
@@ -56,14 +85,23 @@ static int cmd_key(HvAes *a) {
             seen |= 1u << sel;
             fprintf(stderr, "hengevm: aes: key select %u (cmd %08x)%s\n", sel, cmd, sel <= 3 ? "" : " not modelled");
         }
-        if (sel <= 3) a->key[ctx] = builtin(sel);
+        if (sel <= 3) {
+            HvAesKey bk = builtin(sel);
+            if (a->key[ctx].len != bk.len || memcmp(a->key[ctx].key, bk.key, bk.len) != 0) {
+                a->key[ctx] = bk;
+                drop_cryptors(a, ctx);
+            }
+        }
         return 1;
     }
     uint32_t len = key_lens[(cmd >> 22) & 3];
     if (len > sizeof a->key[ctx].key) return 1;
     if (!has_payload(a, len / 4)) return 0; /* wait for the key words */
-    memcpy(a->key[ctx].key, &a->fifo[1], len);
-    a->key[ctx].len = len;
+    if (a->key[ctx].len != len || memcmp(a->key[ctx].key, &a->fifo[1], len) != 0) {
+        memcpy(a->key[ctx].key, &a->fifo[1], len);
+        a->key[ctx].len = len;
+        drop_cryptors(a, ctx);
+    }
     return 1;
 }
 
@@ -91,14 +129,42 @@ static int cmd_data(HvAes *a) {
                                (unsigned long long)src, (unsigned long long)dst, len);
         return 1;
     }
-    uint8_t *tmp = malloc(len ? len : 1);
-    size_t moved = 0;
-    CCCryptorStatus st = CCCrypt(a->encrypt ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, a->cbc ? 0 : kCCOptionECBMode,
-                                 k->key, k->len, a->cbc ? (const void *)a->iv[iv_ctx] : NULL, in, len, tmp, len,
-                                 &moved);
-    if (st == kCCSuccess) memcpy(out, tmp, len), hv_dma_written(a->m, dst, len);
-    else if (a->m->log) fprintf(stderr, "hengevm: aes: cipher failed (%d), length %u\n", (int)st, len);
-    free(tmp);
+    if (!len) return 1;
+    if (len & 15) {
+        if (a->m->log) fprintf(stderr, "hengevm: aes: unaligned length %u\n", len);
+        return 1;
+    }
+    int enc = a->encrypt ? 1 : 0, cbc = a->cbc ? 1 : 0;
+    CCCryptorRef ref = (CCCryptorRef)a->cryptor[key_ctx][enc][cbc];
+    CCCryptorStatus st = kCCSuccess;
+    if (!ref) {
+        st = CCCryptorCreate(enc ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, cbc ? 0 : kCCOptionECBMode,
+                             k->key, k->len, cbc ? (const void *)a->iv[iv_ctx] : NULL, &ref);
+        if (st == kCCSuccess) a->cryptor[key_ctx][enc][cbc] = (void *)ref;
+    } else if (cbc) {
+        st = CCCryptorReset(ref, a->iv[iv_ctx]);
+    }
+    if (st == kCCSuccess) {
+        int partial_overlap = in != out && (in + len > out && out + len > in);
+        uint8_t *dst_buf = out;
+        if (partial_overlap) {
+            if (len > a->scratch_cap) {
+                uint8_t *nb = realloc(a->scratch, len);
+                if (!nb) return 1;
+                a->scratch = nb;
+                a->scratch_cap = len;
+            }
+            dst_buf = a->scratch;
+        }
+        size_t moved = 0;
+        st = CCCryptorUpdate(ref, in, len, dst_buf, len, &moved);
+        if (st == kCCSuccess) {
+            if (partial_overlap) memcpy(out, dst_buf, len);
+            hv_dma_written(a->m, dst, len);
+        }
+    }
+    if (st != kCCSuccess && a->m->log)
+        fprintf(stderr, "hengevm: aes: cipher failed (%d), length %u\n", (int)st, len);
     return 1;
 }
 
@@ -113,7 +179,9 @@ static int cmd_store_iv(HvAes *a) {
 
 static void fifo_process(HvAes *a) {
     if (!a->fifo_idx) return;
-    if (a->m->log >= 1 && getenv("HENGEVM_AES_LOG"))
+    static int aes_log = -1;
+    if (aes_log < 0) aes_log = getenv("HENGEVM_AES_LOG") != NULL;
+    if (a->m->log >= 1 && aes_log)
         fprintf(stderr, "hengevm: aes cmd %x (word %u of command %08x)\n", a->fifo[0] >> CMD_SHIFT, a->fifo_idx, a->fifo[0]);
     int done;
     switch (a->fifo[0] >> CMD_SHIFT) {
@@ -139,22 +207,27 @@ static void fifo_process(HvAes *a) {
 static uint64_t aes1_read(void *opaque, uint64_t off, unsigned size) {
     (void)size;
     HvAes *a = opaque;
+    aes_lock(a);
+    uint64_t r = 0;
     switch (off) {
-    case REG_STATUS: return a->status;
-    case REG_IRQ_STATUS: return a->irq_status;
-    case REG_IRQ_ENABLE: return a->irq_enable;
-    case REG_WATERMARK: return a->watermark;
-    case REG_Q_STATUS: return a->q_status;
-    case REG_FLAG_INFO: return a->flag_info;
+    case REG_STATUS: r = a->status; break;
+    case REG_IRQ_STATUS: r = a->irq_status; break;
+    case REG_IRQ_ENABLE: r = a->irq_enable; break;
+    case REG_WATERMARK: r = a->watermark; break;
+    case REG_Q_STATUS: r = a->q_status; break;
+    case REG_FLAG_INFO: r = a->flag_info; break;
     default:
         if (a->m->log >= 2) fprintf(stderr, "hengevm: aes: read of unknown offset %llx\n", (unsigned long long)off);
-        return 0;
+        break;
     }
+    aes_unlock(a);
+    return r;
 }
 
 static void aes1_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     (void)size;
     HvAes *a = opaque;
+    aes_lock(a);
     switch (off) {
     case REG_IRQ_STATUS: a->irq_status &= ~(uint32_t)v; break;
     case REG_IRQ_ENABLE: a->irq_enable = (uint32_t)v; break;
@@ -164,9 +237,11 @@ static void aes1_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
         break;
     default:
         if (a->m->log >= 2) fprintf(stderr, "hengevm: aes: write of unknown offset %llx\n", (unsigned long long)off);
+        aes_unlock(a);
         return;
     }
     update_irq(a);
+    aes_unlock(a);
 }
 
 static uint64_t aes2_read(void *opaque, uint64_t off, unsigned size) {
@@ -188,6 +263,8 @@ HvAes *hv_aes_create(HvMachine *m, HvGic *gic, uint64_t pa1, uint64_t pa2, int i
     a->status = 0x3f80; /* QEMU's reset values */
     a->q_status = 2;
     hv_machine_add_mmio(m, pa1, 0x4000, a, aes1_read, aes1_write, "aes");
+    m->mmio[m->nmmio - 1].self_locked = 1;
     hv_machine_add_mmio(m, pa2, 0x4000, a, aes2_read, aes2_write, "aes2");
+    m->mmio[m->nmmio - 1].self_locked = 1;
     return a;
 }

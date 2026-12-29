@@ -80,6 +80,22 @@ static uint64_t ecam_read(void *opaque, uint64_t off, unsigned size) {
     return v;
 }
 
+static void rebuild_bars(HvPcie *p) {
+    int n = 0;
+    for (int s = 0; s < HV_PCI_SLOTS; s++) {
+        HvPciDev *d = p->dev[s];
+        if (!d || !(get16(d->config + PCI_COMMAND) & CMD_MEMORY)) continue;
+        for (int b = 0; b < 6; b++) {
+            if (!d->bar_size[b]) continue;
+            uint64_t base = hv_pci_bar_addr(d, b);
+            if (!base) continue;
+            p->active_bars[n++] = (HvPciActiveBar){.base = base, .size = d->bar_size[b], .dev = d, .bar = b};
+        }
+    }
+    p->nactive_bars = n;
+    if (p->last_bar >= n) p->last_bar = 0;
+}
+
 static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvPcie *p = opaque;
     uint32_t bus = (uint32_t)(off >> 20), slot = (off >> 15) & 31, fn = (off >> 12) & 7, reg = off & 0xfff;
@@ -94,21 +110,30 @@ static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
         int level = (get16(d->config + PCI_STATUS) & STATUS_INTX) != 0;
         hv_pci_set_intx(d, level);
     }
+    if (reg < 0x28 && reg + size > PCI_COMMAND) rebuild_bars(p);
 }
 
-/* The MMIO window: find the BAR that claims the address. */
+/* The MMIO window: find the BAR that claims the address (O(1) MRU hit on active_bars). */
 static HvPciDev *bar_lookup(HvPcie *p, uint64_t pa, int *bar, uint64_t *off) {
-    for (int s = 0; s < HV_PCI_SLOTS; s++) {
-        HvPciDev *d = p->dev[s];
-        if (!d || !(get16(d->config + PCI_COMMAND) & CMD_MEMORY)) continue;
-        for (int b = 0; b < 6; b++) {
-            if (!d->bar_size[b]) continue;
-            uint64_t base = hv_pci_bar_addr(d, b);
-            if (base && pa - base < d->bar_size[b]) {
-                *bar = b;
-                *off = pa - base;
-                return d;
-            }
+    int n = p->nactive_bars;
+    if (!n) return NULL;
+    int last = p->last_bar;
+    if (last < n) {
+        const HvPciActiveBar *ab = &p->active_bars[last];
+        if (pa - ab->base < ab->size) {
+            *bar = ab->bar;
+            *off = pa - ab->base;
+            return ab->dev;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        if (i == last) continue;
+        const HvPciActiveBar *ab = &p->active_bars[i];
+        if (pa - ab->base < ab->size) {
+            p->last_bar = i;
+            *bar = ab->bar;
+            *off = pa - ab->base;
+            return ab->dev;
         }
     }
     return NULL;
@@ -137,6 +162,7 @@ int hv_pcie_attach(HvPcie *p, HvPciDev *d) {
         p->dev[s] = d;
         d->bus = p;
         d->slot = s;
+        rebuild_bars(p);
         return s;
     }
     return -1;

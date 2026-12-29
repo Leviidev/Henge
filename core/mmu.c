@@ -258,19 +258,21 @@ void hv_ijc_switch(HvCpu *cpu) {
         return;
     }
     uint64_t base = cpu->ttbr0_el1 & OA_MASK & ~1ull;
-    if (!cpu->asid_cid[asid] || cpu->asid_base[asid] != base) {
-        cpu->asid_cid[asid] = fresh_cid(cpu);
+    uint16_t cid = __atomic_load_n(&cpu->asid_cid[asid], __ATOMIC_ACQUIRE);
+    if (!cid || cpu->asid_base[asid] != base) {
+        cid = fresh_cid(cpu);
+        __atomic_store_n(&cpu->asid_cid[asid], cid, __ATOMIC_RELEASE);
         cpu->asid_base[asid] = base;
-        cpu->cid_asid[cpu->asid_cid[asid]] = (uint16_t)asid;
+        cpu->cid_asid[cid] = (uint16_t)asid;
         if (cpu->nasid_log < HV_ASID_LOG) cpu->asid_log[cpu->nasid_log] = (uint16_t)asid;
         if (cpu->nasid_log <= HV_ASID_LOG) cpu->nasid_log++;
     }
-    cpu->ijc_salt[0] = (uint64_t)cpu->asid_cid[asid] << 48;
+    cpu->ijc_salt[0] = (uint64_t)cid << 48;
 }
 
 void hv_ijc_drop_asid(HvCpu *cpu, uint16_t asid) {
     if (cpu->m) cpu->m->stats.ijc_resets++;
-    cpu->asid_cid[asid] = 0;
+    __atomic_store_n(&cpu->asid_cid[asid], 0, __ATOMIC_RELEASE);
     int cur = current_asid(cpu);
     if (cur == asid || cur < 0) hv_ijc_switch(cpu); /* without ASIDs, any drop may be about the current process */
 }
@@ -763,6 +765,41 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
     return ok;
 }
 
+/* Lock-free remote TLBI ASIDE1IS when target is running a different ASID:
+   drops target's stashed TLB entries for `asid` and clears `asid_cid[asid]` so
+   returning to `asid` allocates a fresh IJC salt, bracketed by walk_seq + ijc_seq.
+   Returns 1 if done with zero kick/sync, 0 if raced (retry), -1 if target is
+   running `asid` (or TCR.A1 == 1) and must handle the TLBI itself. */
+int hv_tlbi_drop_remote_asid(HvCpu *target, uint16_t asid) {
+    HvPerCpu *p = target->pc_state;
+    if (!p) return -1;
+    uint32_t s1 = __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST);
+    if (s1 & 1) {
+        if (target->m && target->m->stats_interval) target->m->stats.race_kind[0]++;
+        return 0;
+    }
+    uint32_t c1 = __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST);
+    if (c1 & 1) {
+        if (target->m && target->m->stats_interval) target->m->stats.race_kind[1]++;
+        return 0;
+    }
+    uint64_t tcr = __atomic_load_n(&target->tcr_el1, __ATOMIC_ACQUIRE);
+    if ((tcr >> 22) & 1) return -1; /* TCR.A1 == 1: no user ASIDs */
+    uint64_t ttbr0 = __atomic_load_n(&target->ttbr0_el1, __ATOMIC_ACQUIRE);
+    if ((uint16_t)(ttbr0 >> 48) == asid) return -1;
+    stash_drop(p, (int)asid);
+    __atomic_store_n(&target->asid_cid[asid], 0, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint32_t s2 = __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST);
+    uint32_t c2 = __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST);
+    uint64_t tcr2 = __atomic_load_n(&target->tcr_el1, __ATOMIC_ACQUIRE);
+    uint64_t ttbr0_2 = __atomic_load_n(&target->ttbr0_el1, __ATOMIC_ACQUIRE);
+    if (s2 != s1 || c2 != c1 || ((tcr2 >> 22) & 1) || (uint16_t)(ttbr0_2 >> 48) == asid) {
+        if (target->m && target->m->stats_interval) target->m->stats.race_kind[2]++;
+        return 0;
+    }
+    return 1;
+}
 /* hv_tlbi_drop_remote_va for npages pages from va at once (big range TLBIs, HV_RANGE_DROP): one pass over the
    stashes instead of one per page, then each page's TLB slots and cached branch targets, all inside one
    walk_seq/ijc_seq window. Same answers: 1 done, 0 raced (try again), -1 only the target can do it. */
@@ -1072,6 +1109,8 @@ static void stash_drop(HvPerCpu *p, int asid) {
    (never an addend), so a restore racing it reads each entry whole or with a tag gone. */
 static void stash_drop_va(HvPerCpu *p, uint64_t va, int asid) {
     uint64_t pg = va & 0x00ffffffffffffffull & ~(uint64_t)PAGE_MASK; /* tagged addresses: by the low 56 bits */
+    uint32_t idx = (uint32_t)(pg >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+    int tmajor = hv_tlb_tmajor;
     for (int i = 0; i < HV_STASHES; i++) {
         HvTlbStash *s = &p->stash[i];
         uint64_t t = __atomic_load_n(&s->ttbr0, __ATOMIC_SEQ_CST);
@@ -1079,6 +1118,9 @@ static void stash_drop_va(HvPerCpu *p, uint64_t va, int asid) {
         uint32_t n = __atomic_load_n(&s->n, __ATOMIC_RELAXED);
         if (n > HV_STASH_CAP) n = HV_STASH_CAP;
         for (uint32_t k = 0; k < n; k++) {
+            uint16_t code = __atomic_load_n(&s->slot[k], __ATOMIC_RELAXED);
+            uint32_t sidx = tmajor ? (code & (HV_TLB_SIZE - 1)) : (code >> 2);
+            if (sidx != idx) continue;
             HvTlbEntry *e = &s->ent[k];
             uint64_t rt = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED), wt = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED),
                      xt = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
@@ -1095,6 +1137,9 @@ static void stash_drop_va(HvPerCpu *p, uint64_t va, int asid) {
 /* stash_drop_va for npages pages from va, in one pass. */
 static void stash_drop_range(HvPerCpu *p, uint64_t va, uint64_t npages, int asid) {
     uint64_t lo = va & 0x00ffffffffffffffull & ~(uint64_t)PAGE_MASK, span = npages << HV_TLB_PAGE_BITS;
+    uint32_t idx0 = (uint32_t)(lo >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+    int filter_idx = npages < HV_TLB_SIZE;
+    int tmajor = hv_tlb_tmajor;
     for (int i = 0; i < HV_STASHES; i++) {
         HvTlbStash *s = &p->stash[i];
         uint64_t t = __atomic_load_n(&s->ttbr0, __ATOMIC_SEQ_CST);
@@ -1102,6 +1147,11 @@ static void stash_drop_range(HvPerCpu *p, uint64_t va, uint64_t npages, int asid
         uint32_t n = __atomic_load_n(&s->n, __ATOMIC_RELAXED);
         if (n > HV_STASH_CAP) n = HV_STASH_CAP;
         for (uint32_t k = 0; k < n; k++) {
+            uint16_t code = __atomic_load_n(&s->slot[k], __ATOMIC_RELAXED);
+            if (filter_idx) {
+                uint32_t sidx = tmajor ? (code & (HV_TLB_SIZE - 1)) : (code >> 2);
+                if (((sidx - idx0) & (HV_TLB_SIZE - 1)) >= npages) continue;
+            }
             HvTlbEntry *e = &s->ent[k];
             uint64_t rt = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED), wt = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED),
                      xt = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
@@ -1207,10 +1257,14 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     static int no_stash = -1; /* HV_NO_STASH: a switch just drops the user entries */
     if (no_stash < 0) no_stash = getenv("HV_NO_STASH") != NULL;
     if (!p || current_asid(cpu) < 0 || m->watch_va || m->watch_pa || no_stash) {
+        if (p) walk_begin(cpu, HV_WALK_ANY);
+        __atomic_store_n(&cpu->ttbr0_el1, now, __ATOMIC_SEQ_CST);
         hv_tlb_flush_user(cpu);
+        if (p) walk_end(cpu);
         return;
     }
     walk_begin(cpu, HV_WALK_ANY);
+    __atomic_store_n(&cpu->ttbr0_el1, now, __ATOMIC_SEQ_CST);
     m->stats.tlb_flushes++;
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;

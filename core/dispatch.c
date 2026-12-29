@@ -893,12 +893,16 @@ static void stop_the_world(HvCpu *cpu) {
 }
 
 int hv_run(HvCpu *cpu) {
-    if (cpu->pc_state) cpu->pc_state->thread = mach_thread_self();
+    if (cpu->pc_state) {
+        cpu->pc_state->thread = mach_thread_self();
+        __atomic_store_n(&cpu->pc_state->pthread, pthread_self(), __ATOMIC_RELEASE);
+    }
     hv_big_lock(cpu->m);
     hv_fp_enter(cpu);
     int r = run(cpu, 0);
     hv_fp_leave(cpu);
     hv_big_unlock(cpu->m);
+    if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->pthread, (pthread_t)0, __ATOMIC_RELEASE);
     return r;
 }
 

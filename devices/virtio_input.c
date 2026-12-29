@@ -101,27 +101,32 @@ void hv_virtio_input_send(HvVirtioInput *d, uint16_t type, uint16_t code, int32_
     if (!d) return;
     pthread_mutex_lock(&d->mu);
     if (d->tail - d->head == HV_VINPUT_RING) {
-        d->head++; /* full: lose the oldest */
+        __atomic_store_n(&d->head, d->head + 1, __ATOMIC_RELAXED); /* full: lose the oldest */
         d->dropped++;
     }
-    uint32_t i = d->tail++ % HV_VINPUT_RING;
+    uint32_t t = d->tail;
+    uint32_t i = t % HV_VINPUT_RING;
     d->ring[i].type = type;
     d->ring[i].code = code;
     d->ring[i].value = (uint32_t)value;
+    __atomic_store_n(&d->tail, t + 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&d->mu);
-    hv_machine_wake(d->vio.m);
+    /* Every move/key/scroll packet ends with EV_SYN: waking once on SYN avoids 3x redundant CPU kicks. */
+    if (type == HV_EV_SYN) hv_machine_wake(d->vio.m);
 }
 
 void hv_virtio_input_poll(HvVirtioInput *d) {
     if (!d) return;
     HvVirtio *v = &d->vio;
     if (!(v->status & 4) || !v->q[EVENTQ].enabled) return; /* DRIVER_OK */
+    if (__atomic_load_n(&d->head, __ATOMIC_RELAXED) == __atomic_load_n(&d->tail, __ATOMIC_ACQUIRE)) return;
     static HvVirtqElem e;
     int any = 0;
     pthread_mutex_lock(&d->mu);
     while (d->head != d->tail) {
         if (hv_virtq_pop(v, EVENTQ, &e) <= 0) break; /* no buffer posted: keep it for later */
-        uint32_t i = d->head++ % HV_VINPUT_RING;
+        uint32_t i = d->head % HV_VINPUT_RING;
+        __atomic_store_n(&d->head, d->head + 1, __ATOMIC_RELAXED);
         uint8_t ev[8];
         memcpy(ev, &d->ring[i].type, 2);
         memcpy(ev + 2, &d->ring[i].code, 2);
