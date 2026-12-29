@@ -721,6 +721,11 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
         fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
                 RATE(ijc_light) / 1e3, RATE(xchained));
+        if (s->wc_hits != last.wc_hits || s->wc_misses != last.wc_misses) {
+            double wt = RATE(wc_hits) + RATE(wc_misses) + 1e-9;
+            fprintf(stderr, "  walk cache: %.0fK hits/s, %.0fK misses/s (%.0f%% hit)\n",
+                    RATE(wc_hits) / 1e3, RATE(wc_misses) / 1e3, 100.0 * RATE(wc_hits) / wt);
+        }
         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored, %.0f/s dropped by a TLBI (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits), RATE(stash_stale),
                 s->stash_hits - last.stash_hits ? (double)(s->stash_entries - last.stash_entries) / (s->stash_hits - last.stash_hits) : 0.0);
         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",

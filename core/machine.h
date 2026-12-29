@@ -82,6 +82,7 @@ typedef struct HvStats {
     uint64_t tr_waits, tr_wait_ticks;   /* translation lock likewise */
     uint64_t words_inline, words_ool, words_pool; /* translated code size by part */
     uint64_t refills;
+    uint64_t wc_hits, wc_misses; /* L2 page-walk cache (HV_WALK_CACHE) hits and misses */
     uint64_t ijc_light;       /* branch-cache misses resolved without the dispatcher (hv_ijc_resolve) */         /* TLB misses filled by the light path (hv_tlb_refill) */
     uint64_t stash_saves, stash_hits, stash_entries; /* user TLB entries kept across process switches */
     uint64_t code_protects;   /* pages that became code (every CPU's TLB scanned for writable entries) */
@@ -153,11 +154,23 @@ typedef struct HvTlbStash {
     HvTlbEntry *ent;
 } HvTlbStash;
 
+#define HV_WALK_CACHE_SETS 128
+#define HV_WALK_CACHE_WAYS 2
+#define HV_WALK_CACHE_SIZE (HV_WALK_CACHE_SETS * HV_WALK_CACHE_WAYS)
+typedef struct HvWalkCacheEntry {
+    uint64_t tag;       /* valid when bit 0 is set: region << 4 | hi << 3 | granule << 1 | 1 */
+    uint64_t ttbr_base; /* TTBR0/TTBR1 root PA (allows entries to survive user process switches) */
+    uint64_t l3_val;    /* (uintptr_t)l3_host | ap_table[1:0] | pxn_table[2] | uxn_table[3] */
+    uint64_t pad;       /* 32 B/entry so both ways of a 2-way set share one 64 B half-line */
+} HvWalkCacheEntry;
+_Static_assert(sizeof(HvWalkCacheEntry) == 32, "HvWalkCacheEntry 2-way set alignment");
+
 typedef struct HvPerCpu {
     /* Interrupt lines into this CPU, driven by the GIC. First and together:
-       translated code reads both with one load (HvCpu.lines_ptr). */
-    int irq_line, fiq_line;
-    uint64_t *ijc;           /* indirect-branch cache tables (cpu->ijc points here) */
+       translated code reads both with one load (HvCpu.lines_ptr). Isolated on
+       its own 128 B Apple Silicon cache line from local-only IJC fields. */
+    _Alignas(128) int irq_line, fiq_line;
+    _Alignas(128) uint64_t *ijc; /* indirect-branch cache tables (cpu->ijc points here) */
     uint64_t ijc_pages[2][1024]; /* hashed bitmap of the user pages any process cached targets in (for all-ASID TLBIs) */
     /* Hashed bitmap of (page, salt) pairs with cached targets: a TLBI for one
        address space drops its entries only if that address space cached
@@ -196,19 +209,22 @@ typedef struct HvPerCpu {
     struct { uint32_t op1, crn, crm, op2; uint64_t xt; } req[64]; /* TLBIs to apply */
     uint32_t nijc_page;
     uint64_t ijc_page[16];       /* code changed: cached targets to forget (hv_ijc_drop_code_page), queued as req */
-    uint64_t req_seq, ack_seq;
+    _Alignas(128) uint64_t req_seq, ack_seq;
     /* active: inside the dispatcher loop (0 while parked: WFI, powered off, at a
        flush barrier). tlb_live: active and not itself waiting for acks, i.e. it
        may be using TLB entries right now. */
     int active, tlb_live;
     uint32_t ack_waiters;        /* CPUs asleep in hv_cpu_sync waiting for ack_seq to move (HV_SYNC_WAIT) */
-    uint32_t walk_seq;           /* odd while it walks page tables and fills its TLB (see hv_tlbi_drop_remote_va) */
+    _Alignas(128) uint32_t walk_seq; /* odd while it walks page tables and fills its TLB (see hv_tlbi_drop_remote_va) */
     uint64_t walk_page[8];       /* the page walk k (walk_seq 2k -> 2k+1) fills, at [k % 8]; HV_WALK_ANY: a process switch */
-    uint32_t ijc_seq;            /* odd while it checks a block's mapping in its TLB and caches it (hv_ijc_fill_checked) */
+    _Alignas(128) uint32_t ijc_seq;  /* odd while it checks a block's mapping in its TLB and caches it (hv_ijc_fill_checked) */
     uint32_t thread;             /* its host thread (mach_port_t), for --stats: is a CPU waited for running at all */
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
     HvTlbStash stash[HV_STASHES];
     uint64_t stash_clock;
+    _Alignas(64) HvWalkCacheEntry wc_ent[HV_WALK_CACHE_SIZE];
+    uint64_t wc_tcr;
+    uint32_t wc_gen, wc_seen_gen;
 } HvPerCpu;
 
 enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
@@ -224,11 +240,11 @@ typedef struct HvMachine {
     int nmmio;
 
     HvJitRegion jit;
-    HvBlock *hash[HV_BLOCK_HASH];
+    _Alignas(128) HvBlock *hash[HV_BLOCK_HASH];
     HvBlock *blocks;
     int nblocks;
     uint32_t max_blocks, max_slots; /* sized from the JIT region (machine.c) */
-    int flush_pending;   /* set by helpers; the dispatcher flushes once the block has left */
+    _Alignas(128) int flush_pending; /* set by helpers; the dispatcher flushes once the block has left */
 
     void *gic;
     /* Devices: called between blocks every so often and while the CPU waits.
@@ -332,7 +348,7 @@ int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_COUNT };
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_WALKCACHE, HV_K_COUNT };
 extern int hv_knob[HV_K_COUNT];
 int hv_knob_set(HvMachine *m, const char *name, int value);
 /* Debugging (HV_WATCH): which pages keep losing their translations. */
