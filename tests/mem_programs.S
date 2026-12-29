@@ -328,14 +328,31 @@ PROGRAM groups
     stp x22, x21, [sp, #-0x60]!
     stp x20, x19, [sp, #0x10]
     str x1, [sp, #0x20]
+    cmp x1, #0
+    tst x2, #7
+    sub sp, sp, #0x10
+    str x1, [sp, #8]
+    add sp, sp, #0x10
     stur w2, [sp, #0x29]
     ldrsb x3, [sp, #0x29]
     ldrsh w4, [sp, #0x2a]
     ldur x5, [sp, #0x23]
     stp q0, q1, [sp, #0x30]
+    fadd v0.4s, v0.4s, v1.4s
+    stp x6, x7, [sp, #0x10]
+    stp x15, x28, [sp, #0x20]
+    mov x15, x1
+    ldp x6, x7, [sp, #0x10]
+    ldp x15, x28, [sp, #0x20]
     ldp q2, q3, [sp, #0x30]
     ldr q4, [sp, #0x40]
     ldp x22, x21, [sp], #0x60
+    // Pinned group with large pair offset from grp->lo (!fits: gimm = 0x2f0 > 504) + stolen registers.
+    add x19, x0, #0x200
+    stp x6, x7, [x19, #-0x100]
+    stp x15, x28, [x19, #0x1f0]
+    ldp x6, x7, [x19, #-0x100]
+    ldp x15, x28, [x19, #0x1f0]
     // A plain base, members before and after the first.
     add x6, x0, #0x800
     ldr x7, [x6, #8]
@@ -351,6 +368,29 @@ PROGRAM groups
     ldr x14, [x12]
     str x13, [x12, #8]
     ldp x16, x17, [x12, #-16]
+    // Frame-pointer alias (mov x29, sp) sharing sp's group, plus stolen base (x28) and post-branch superblock grouping.
+    stp x29, x30, [sp, #-0x20]!
+    mov x29, sp
+    stp x19, x20, [sp, #0x10]
+    ldr x1, [x29, #0x10]
+    ldr x2, [x29, #0x18]
+    add x28, x0, #0x400
+    str x1, [x28, #0]
+    str x2, [x28, #8]
+    ldr x3, [x28, #0]
+    ldr x4, [x28, #8]
+    cbz x1, 1f
+    ldr x5, [x28, #0]
+    str x4, [x28, #16]
+    ldr x19, [x28, #16]
+1:  ldp x19, x20, [sp, #0x10]
+    ldp x29, x30, [sp], #0x20
+    // Intervening single-access load on another base (dead 1-access group) between two members of x12's group.
+    add x12, x0, #0x100
+    str x1, [x12, #0]
+    ldr x14, [sp, #0]
+    str x2, [x12, #8]
+    add x14, x14, x1
     // Base overwritten by a load in the group.
     ldr x12, [x12, #-8]
 END groups
