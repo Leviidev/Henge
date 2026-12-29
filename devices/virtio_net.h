@@ -9,6 +9,8 @@
 typedef struct HvVirtioNet {
     HvVirtio vio;
     void (*transmit)(void *opaque, const uint8_t *frame, uint32_t len);
+    void (*transmit_batch)(void *opaque, const uint8_t *const *frames, const uint32_t *lens, int count);
+    void (*rx_ready)(void *opaque);
     void *opaque;
     uint64_t tx_frames, rx_frames, rx_dropped;
 } HvVirtioNet;

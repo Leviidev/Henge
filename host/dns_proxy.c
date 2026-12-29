@@ -11,15 +11,14 @@
 #include "dns_proxy.h"
 #include "machine.h"
 
+#include <dispatch/dispatch.h>
 #include <dns_sd.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <time.h>
 
 #define MAX_QUERY 512
 #define MAX_ANSWERS 64
@@ -33,7 +32,7 @@ typedef struct {
     uint8_t rdata[MAX_RDATA];
 } Answer;
 
-typedef struct {
+typedef struct Query {
     HvDnsSend send;
     uint8_t frame[14 + 60 + 8 + MAX_QUERY]; /* the guest's query, for its addresses (and to hand back) */
     uint32_t len;
@@ -43,6 +42,11 @@ typedef struct {
     char name[1025];
     Answer ans[MAX_ANSWERS];
     int nans, nodata, failed, done;
+    DNSServiceRef ref;
+    dispatch_source_t read_src;
+    dispatch_source_t timer;
+    int finishing;
+    struct Query *prev, *next;
 } Query;
 
 static atomic_int inflight, unanswered_in_a_row;
@@ -51,6 +55,16 @@ static atomic_ullong answered, handed_back, timed_out;
 static atomic_int stopping;
 static pthread_mutex_t lifecycle_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t lifecycle_cv = PTHREAD_COND_INITIALIZER;
+static dispatch_queue_t dns_queue;
+static dispatch_once_t dns_queue_once;
+static Query *active_head; /* dns_queue-only list of live queries for instant stop() cancellation */
+
+static void ensure_dns_queue(void) {
+    dispatch_once(&dns_queue_once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        dns_queue = dispatch_queue_create("hengevm.dns", attr);
+    });
+}
 
 static void lookup_finished(void) {
     pthread_mutex_lock(&lifecycle_mu);
@@ -59,7 +73,10 @@ static void lookup_finished(void) {
     pthread_mutex_unlock(&lifecycle_mu);
 }
 
+static void finish_query(Query *q, int send_reply);
+
 void hv_dns_proxy_start(void) {
+    ensure_dns_queue();
     pthread_mutex_lock(&lifecycle_mu);
     atomic_store(&stopping, 0);
     atomic_store(&answered, 0);
@@ -70,16 +87,14 @@ void hv_dns_proxy_start(void) {
 }
 
 void hv_dns_proxy_stop(void) {
-    pthread_mutex_lock(&lifecycle_mu);
+    ensure_dns_queue();
     atomic_store(&stopping, 1);
+    dispatch_sync(dns_queue, ^{
+        while (active_head) finish_query(active_head, 0);
+    });
+    pthread_mutex_lock(&lifecycle_mu);
     while (atomic_load(&inflight)) pthread_cond_wait(&lifecycle_cv, &lifecycle_mu);
     pthread_mutex_unlock(&lifecycle_mu);
-}
-
-static int64_t now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
@@ -151,7 +166,8 @@ static uint16_t ip_checksum(const uint8_t *p, uint32_t n) {
 
 /* The reply frame, from 10.0.2.3:53 to the guest's port, with rcode and the answers that fit. */
 static void reply(Query *q, int rcode) {
-    static const size_t cap = 14 + 20 + 8 + 4096;
+    enum { MAX_REPLY = 4096 };
+    static const size_t cap = 14 + 20 + 8 + MAX_REPLY;
     uint8_t *f = calloc(1, cap);
     if (!f) return;
     const uint8_t *in = q->frame;
@@ -166,7 +182,7 @@ static void reply(Query *q, int rcode) {
     dns[3] = (uint8_t)(0x80 | (rcode & 15));   /* RA */
     wr16(dns + 4, 1);
     wr16(dns + 8, 0);
-    uint32_t limit = q->udp_max, n = qlen, nans = 0;
+    uint32_t limit = q->udp_max < MAX_REPLY ? q->udp_max : MAX_REPLY, n = qlen, nans = 0;
     int truncated = 0;
     for (int i = 0; i < q->nans; i++) {
         const Answer *a = &q->ans[i];
@@ -215,52 +231,96 @@ static void reply(Query *q, int rcode) {
     free(f);
 }
 
-static void *lookup(void *arg) {
-    Query *q = arg;
+static void finish_query(Query *q, int send_reply) {
+    if (q->finishing) return;
+    q->finishing = 1;
+    if (q->prev) q->prev->next = q->next;
+    else if (active_head == q) active_head = q->next;
+    if (q->next) q->next->prev = q->prev;
+    q->prev = q->next = NULL;
+    if (q->timer) {
+        dispatch_source_cancel(q->timer);
+        dispatch_release(q->timer);
+        q->timer = NULL;
+    }
+    if (send_reply && !atomic_load(&stopping)) {
+        if (!q->done || q->failed) {
+            atomic_fetch_add(&timed_out, 1);
+            if (atomic_fetch_add(&unanswered_in_a_row, 1) + 1 == GIVE_UP && hv_knob[HV_K_DNSPROXY]) {
+                hv_knob[HV_K_DNSPROXY] = 0; /* not hv_knob_set: no translation depends on it */
+                fprintf(stderr, "hengevm: dns: %d lookups in a row unanswered by the system resolver: libslirp answers from now on\n", GIVE_UP);
+            }
+        } else {
+            atomic_store(&unanswered_in_a_row, 0);
+        }
+        reply(q, q->done && !q->failed ? 0 : 2); /* SERVFAIL when nothing came */
+        atomic_fetch_add(&answered, 1);
+    }
+    if (q->read_src) {
+        dispatch_source_t rs = q->read_src;
+        q->read_src = NULL;
+        dispatch_source_cancel(rs);
+        dispatch_release(rs);
+        return; /* cancel handler deallocates q->ref after kqueue unregisters fd, then frees q */
+    }
+    if (q->ref) {
+        DNSServiceRefDeallocate(q->ref);
+        q->ref = NULL;
+    }
+    free(q);
+    lookup_finished();
+}
+
+static void start_query_on_queue(Query *q) {
     if (atomic_load(&stopping)) {
         free(q);
         lookup_finished();
-        return NULL;
+        return;
     }
-    DNSServiceRef ref = NULL;
-    DNSServiceErrorType err = DNSServiceQueryRecord(&ref, kDNSServiceFlagsReturnIntermediates, 0, q->name, q->qtype,
+    DNSServiceErrorType err = DNSServiceQueryRecord(&q->ref, kDNSServiceFlagsReturnIntermediates, 0, q->name, q->qtype,
                                                     q->qclass, on_record, q);
-    if (err != kDNSServiceErr_NoError) {
+    int fd = err == kDNSServiceErr_NoError ? DNSServiceRefSockFD(q->ref) : -1;
+    if (err != kDNSServiceErr_NoError || fd < 0) {
+        if (q->ref) {
+            DNSServiceRefDeallocate(q->ref);
+            q->ref = NULL;
+        }
         if (!atomic_load(&stopping)) {
             q->send(q->frame, q->len, 0); /* libslirp, as before */
             atomic_fetch_add(&handed_back, 1);
         }
-    } else {
-        int fd = DNSServiceRefSockFD(ref);
-        int64_t end = now_ms() + TIMEOUT_MS;
-        while (!q->done && !atomic_load(&stopping)) {
-            int64_t left = end - now_ms();
-            if (left <= 0) break;
-            struct pollfd p = {fd, POLLIN, 0};
-            int r = poll(&p, 1, (int)(left < 100 ? left : 100));
-            if (r > 0 && DNSServiceProcessResult(ref) != kDNSServiceErr_NoError) {
-                q->failed = 1;
-                break;
-            }
-        }
-        DNSServiceRefDeallocate(ref);
-        if (!atomic_load(&stopping)) {
-            if (!q->done || q->failed) {
-                atomic_fetch_add(&timed_out, 1);
-                if (atomic_fetch_add(&unanswered_in_a_row, 1) + 1 == GIVE_UP && hv_knob[HV_K_DNSPROXY]) {
-                    hv_knob[HV_K_DNSPROXY] = 0; /* not hv_knob_set: no translation depends on it */
-                    fprintf(stderr, "hengevm: dns: %d lookups in a row unanswered by the system resolver: libslirp answers from now on\n", GIVE_UP);
-                }
-            } else {
-                atomic_store(&unanswered_in_a_row, 0);
-            }
-            reply(q, q->done && !q->failed ? 0 : 2); /* SERVFAIL when nothing came */
-            atomic_fetch_add(&answered, 1);
-        }
+        free(q);
+        lookup_finished();
+        return;
     }
-    free(q);
-    lookup_finished();
-    return NULL;
+    q->next = active_head;
+    if (active_head) active_head->prev = q;
+    active_head = q;
+    q->read_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, dns_queue);
+    dispatch_source_set_event_handler(q->read_src, ^{
+        if (q->finishing) return;
+        if (DNSServiceProcessResult(q->ref) != kDNSServiceErr_NoError) {
+            q->failed = 1;
+            q->done = 1;
+        }
+        if (q->done) finish_query(q, 1);
+    });
+    dispatch_source_set_cancel_handler(q->read_src, ^{
+        if (q->ref) {
+            DNSServiceRefDeallocate(q->ref);
+            q->ref = NULL;
+        }
+        free(q);
+        lookup_finished();
+    });
+    q->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dns_queue);
+    dispatch_source_set_timer(q->timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)TIMEOUT_MS * NSEC_PER_MSEC),
+                              DISPATCH_TIME_FOREVER, 50 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(q->timer, ^{
+        finish_query(q, 1);
+    });
+    dispatch_resume(q->read_src);
+    dispatch_resume(q->timer);
 }
 
 int hv_dns_proxy_on(void) {
@@ -279,7 +339,8 @@ int hv_dns_proxy_take(const uint8_t *p, uint32_t len, HvDnsSend send) {
     const uint8_t *udp = ip + ihl;
     if (rd16(udp + 2) != 53) return 0;
     uint32_t udplen = rd16(udp + 4);
-    if (udplen < 8 + 12 || udplen > iplen - ihl || udplen - 8 > MAX_QUERY) return 0;
+    /* The datagram fills the packet: 14 + iplen then fits Query.frame. */
+    if (udplen < 8 + 12 || udplen != iplen - ihl || udplen - 8 > MAX_QUERY) return 0;
     const uint8_t *dns = udp + 8;
     uint32_t dlen = udplen - 8;
     /* A standard query with one question and nothing else but maybe an OPT record. */
@@ -320,18 +381,10 @@ int hv_dns_proxy_take(const uint8_t *p, uint32_t len, HvDnsSend send) {
     q->len = 14 + iplen;
     q->ip_off = 14, q->udp_off = 14 + ihl, q->dns_off = 14 + ihl + 8, q->qend = q->dns_off + qend;
     q->send = send;
-    pthread_t t;
-    pthread_attr_t at;
-    pthread_attr_init(&at);
-    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&at, 256 * 1024);
-    int ok = pthread_create(&t, &at, lookup, q) == 0;
-    pthread_attr_destroy(&at);
-    if (!ok) {
-        free(q);
-        lookup_finished();
-        return 0;
-    }
+    ensure_dns_queue();
+    dispatch_async(dns_queue, ^{
+        start_query_on_queue(q);
+    });
     return 1;
 }
 
