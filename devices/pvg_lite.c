@@ -773,6 +773,12 @@ static void gfx_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
         hv_gicv3_pend(p->gic, p->gfx_irq);
     } else if (off == 0x1020 && v < MAX_CHANNELS) {
         do_channel(p, (uint32_t)v);
+        uint32_t pending = p->chan_pending & ~(1u << (uint32_t)v);
+        if (pending) {
+            p->chan_pending &= ~pending;
+            for (uint32_t ch = 1; ch < MAX_CHANNELS; ch++)
+                if (pending & (1u << ch)) do_channel(p, ch);
+        }
         if (__atomic_load_n(&p->status, __ATOMIC_ACQUIRE)) hv_gicv3_pend(p->gic, p->gfx_irq);
     } else if (p->log && off != 0x1020) {
         fprintf(stderr, "hengevm: pvg-lite: write +%llx = %llx\n", (unsigned long long)off, (unsigned long long)v);

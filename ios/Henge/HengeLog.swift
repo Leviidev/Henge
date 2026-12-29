@@ -199,7 +199,7 @@ enum HengeLog {
             }
         }
         t.name = "com.henge.log.reader"
-        t.qualityOfService = .userInitiated
+        t.qualityOfService = .utility
         t.start()
     }
 
