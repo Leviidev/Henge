@@ -89,7 +89,9 @@ struct MacSettingsView: View {
                                 mac.hardwareModelID = preset.modelID
                                 mac.hardwareBoardID = preset.boardID
                                 mac.hardwareChipName = preset.chipName
-                                mac.hardwareMLB = MacHardwareIdentity.generateMLB(serial: mac.resolvedSerial, boardID: preset.boardID)
+                                if !mac.resolvedSerial.isEmpty {
+                                    mac.hardwareMLB = MacHardwareIdentity.generateMLB(serial: mac.resolvedSerial, boardID: preset.boardID)
+                                }
                                 save()
                             }
                             .font(.system(size: 13, weight: .semibold))

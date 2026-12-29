@@ -198,18 +198,20 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     /// installed before this existed keeps the identity the engine derived from its ECID.
     var resolvedSerial: String {
         let trimmed = hardwareSerial?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
-        return trimmed.isEmpty ? MacHardwareIdentity.generateSerial() : String(trimmed.prefix(20))
+        return trimmed.isEmpty ? "" : String(trimmed.prefix(20))
     }
 
     var resolvedMLB: String {
+        let serial = resolvedSerial
+        guard !serial.isEmpty else { return "" }
         let trimmed = hardwareMLB?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
-        return MacHardwareIdentity.isValidMLB(trimmed, serial: resolvedSerial)
+        return MacHardwareIdentity.isValidMLB(trimmed, serial: serial)
             ? trimmed
-            : MacHardwareIdentity.generateMLB(serial: resolvedSerial, boardID: resolvedBoardID)
+            : MacHardwareIdentity.generateMLB(serial: serial, boardID: resolvedBoardID)
     }
 
     var resolvedMacAddress: String {
-        MacHardwareIdentity.normalizeMacAddress(hardwareMacAddress) ?? MacHardwareIdentity.generateMacAddress()
+        MacHardwareIdentity.normalizeMacAddress(hardwareMacAddress) ?? ""
     }
 
     var formattedECID: String { String(format: "0x%016llX", ecid) }
