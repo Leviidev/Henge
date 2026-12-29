@@ -1060,8 +1060,10 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         }
         int64_t gimm = (int64_t)e->goff[e->cur_i] - grp->lo;
         int64_t scale = 1ll << op.size;
-        int fits = pair ? gimm % scale == 0 && gimm / scale >= -64 && gimm / scale < 64
-                        : (gimm >= 0 && gimm % scale == 0 && gimm / scale < 4096) || (gimm >= -256 && gimm < 256);
+        int ordered = op.kind == HV_MEM_ORDERED;
+        int fits = ordered ? (gimm >= -256 && gimm < 256)
+                 : pair ? (gimm % scale == 0 && gimm / scale >= -64 && gimm / scale < 64)
+                        : ((gimm >= 0 && gimm % scale == 0 && gimm / scale < 4096) || (gimm >= -256 && gimm < 256));
         int rt_stolen = !op.vec && is_stolen(op.rt);
         int rt2_stolen = pair && !op.vec && is_stolen(op.rt2);
         int both_stolen = rt_stolen && rt2_stolen && op.rt2 != op.rt;
@@ -1081,7 +1083,10 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         if (rt_stolen && !op.load) put(e, LDR_X(rt, 28, slot_of(op.rt)));
         if (rt2_stolen && rt2 != rt && !op.load) put(e, LDR_X(rt2, 28, slot_of(op.rt2)));
         uint32_t out;
-        if (pair) {
+        if (ordered) {
+            out = (insn & ~(0x1ffu << 12) & ~(0x1fu << 5) & ~0x1fu) |
+                  (((uint32_t)gimm & 0x1ffu) << 12) | (uint32_t)host << 5 | (uint32_t)rt;
+        } else if (pair) {
             uint32_t opc = op.vec ? op.size - 2u : (op.sign ? 1u : op.size == 3 ? 2u : 0u);
             out = opc << 30 | 0x29000000u | (uint32_t)op.vec << 26 | (uint32_t)op.load << 22 |
                   ((uint32_t)(gimm >> op.size) & 0x7f) << 15 | rt2 << 10 | (uint32_t)host << 5 | rt;
@@ -1165,7 +1170,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     int sp_base = !literal && op.rn == 31; /* the guest SP, which is the host SP while blocks run */
     int base_stolen = !literal && (sp_base || is_stolen(op.rn));
     int direct = !literal && !base_stolen &&
-                 (op.mode == HV_ADDR_POST || ((op.mode == HV_ADDR_OFFSET || op.mode == HV_ADDR_PRE) && op.imm == 0));
+                 (op.mode == HV_ADDR_BASE || op.mode == HV_ADDR_POST ||
+                  ((op.mode == HV_ADDR_OFFSET || op.mode == HV_ADDR_PRE) && op.imm == 0));
     int addr = direct ? op.rn : A;
     int base = op.rn;
     if (role) {
@@ -1235,8 +1241,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     if (!reg_offset && !role) put(e, ADD_LSL(A, addr, U, 0));
     if (role) {
         int64_t scale = 1ll << op.size;
-        int fits = pair ? gimm % scale == 0 && gimm / scale >= -64 && gimm / scale < 64
-                        : (gimm >= 0 && gimm % scale == 0 && gimm / scale < 4096) || (gimm >= -256 && gimm < 256);
+        int fits = op.kind == HV_MEM_ORDERED ? (gimm >= -256 && gimm < 256)
+                 : pair ? (gimm % scale == 0 && gimm / scale >= -64 && gimm / scale < 64)
+                        : ((gimm >= 0 && gimm % scale == 0 && gimm / scale < 4096) || (gimm >= -256 && gimm < 256));
         if (!fits) {
             put_add_imm(e, A, A, gimm);
             gimm = 0;
@@ -1294,7 +1301,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         break;
     default: /* ORDERED, CAS, ATOMIC: same instruction on the host address */
         out = (insn & ~(0x1fu << 5) & ~0x1fu) | A << 5 | rt;
-        if ((insn & 0x3f200c00) == 0x19000000) out &= ~(0x1ffu << 12); /* LDAPUR/STLUR: drop imm9 */
+        if ((insn & 0x3f200c00) == 0x19000000)
+            out = (out & ~(0x1ffu << 12)) | (role ? (((uint32_t)gimm & 0x1ffu) << 12) : 0u); /* LDAPUR/STLUR */
         if (rmw) out = (out & ~(0x1fu << 16)) | rs << 16;
         break;
     }
@@ -1973,7 +1981,9 @@ static void emit_ool(Emit *e) {
    ALU and SIMD (writing at most Rd), PC-relative, PAC, prefetches and other
    loads and stores; anything else ends every group. */
 static int group_op(const HvMemOp *op) {
-    if (!((op->kind == HV_MEM_SINGLE || op->kind == HV_MEM_PAIR || op->kind == HV_MEM_LDRA) && !op->align && !op->unpriv && op->bytes <= 64))
+    if (!((op->kind == HV_MEM_SINGLE || op->kind == HV_MEM_PAIR || op->kind == HV_MEM_LDRA ||
+           (op->kind == HV_MEM_ORDERED && op->mode == HV_ADDR_OFFSET)) &&
+          !op->align && !op->unpriv && op->bytes <= 64))
         return 0;
     if (op->mode == HV_ADDR_OFFSET) return 1;
     return (op->mode == HV_ADDR_PRE || op->mode == HV_ADDR_POST) && (op->rn == 31 || !is_stolen(op->rn));
