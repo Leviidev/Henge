@@ -212,11 +212,11 @@ Raw logs stay in my local `henge-worktrees` folder and are not in the repo. I ca
 - [duo]: `duo-results-2026-11-12/` (`RESULTS.md`, boots B, C0, C1, F).
 - [harness]: `harness/` (README, scripts, `runs/_sample/henge.log`, a 1,658 s run on an older build).
 - [logs13]: the fork's `logs/2026-11-13/` (`analysis-stats.tsv`, `runs/henge.log`).
-- My unpublished handoff notes of 2026-11-12 (items 13, 15, 19, 21, 22), the fork's `docs/status-2026-11-13.md`, and the tracking issue oliverames/Henge#21.
+- The tracking issue oliverames/Henge#21.
 - Builds: `build-baseline-perf-*.log`. A/B inputs: `tlb-ab-2026-11-12/`, `jit-ab-2026-11-12/`.
 - PR text: #134, #157, #176, #186 and issue #120 on Leviidev/Henge.
 
-## 7. 2026-12-28 update (iPhone Duo, iOS 27.4, Waves 19 to 35)
+## 7. 2026-12-28 update (iPhone Duo, iOS 27.4, Waves 19 to 39)
 
 All Chickadee runs below used the same iPhone Duo (`iPhone19,4`, A20 Pro, iOS 27.4), 2 vCPUs, 6 GB guest RAM, `HV_EL0_WINDOW=0`, `HV_SWITCH_FLUSH=4`, `HV_SHARED_KEEP=1`, and `HV_SUPERBLOCKS=1` unless noted. Every run was 100% Hot throughout, and CLI runs killed auto-restored guest Safari first (`killall Safari 2>/dev/null`) because Safari previously reopened Speedometer 3.0 in the background and confounded the `w22-sb1-grp1` run (`JSC_MS=475`).
 
@@ -254,17 +254,67 @@ On `3f645b6` with `HV_SUPERBLOCKS=1` and `HV_PROF_IOS=2` (`tools/prof_words.py`)
 
 ### 7.4 Unmeasured waves implemented for next Chickadee A/B
 
-None of Waves 31 to 35 below have Chickadee numbers yet:
+None of Waves 31 to 39 below have Chickadee numbers yet:
 
-- **Wave 31:** per-page `HvRam.code_blocks[pg]` refcount to unprotect recycled code pages on eviction/flush, plus zero-walk early bailout on code-protected writes (`16 to 34K/s` in `w29-tlb14-clean`).
-- **Wave 32:** split `shared_fills[4096]` and `shared_chunks_used[4]` from private `user_fills[4096]` for O(1) `HV_SHARED_KEEP` context switches (`9,660 switches/s` with 2,019 entries each in `w29-tlb14-clean`).
-- **Wave 33:** zero-NEON `hv_fast_slow_mem` in `_hv_slow_thunk` and `core/mmu.c` for page-crossing GPR `LDR`/`STR`/`LDP`/`STP` (`13 to 23K/s` page end plus `12 to 22K/s` second-page `other`), last-15-byte TLB misses, and non-SMC code-page writes (`16 to 34K/s`).
-- **Wave 34:** cross-CPU early chaining in `hv_translate_place`, plus zero-NEON local GICv3 `ICC_IAR0/1`, `ICC_EOIR0/1`, and `CNTV_TVAL/CVAL` clearing `vtimer_level` via an atomic per-CPU GIC spinlock (targeting the top remaining 10 to 13K/s sysreg traps).
-- **Wave 35:** internal forward diamond conditional branch inlining inside superblocks (`try_inline_fwd_branch`), removing chain slots, cold stubs, and duplicate merge-point block translations on `if`/guard diamonds.
+- **Wave 31 (`3e81b62`):** per-page `HvRam.code_blocks[pg]` refcount to unprotect recycled code pages on eviction/flush, plus zero-walk early bailout on code-protected writes (`16 to 34K/s` in `w29-tlb14-clean`).
+- **Wave 32 (`8554dcd`):** split `shared_fills[4096]` and `shared_chunks_used[4]` from private `user_fills[4096]` for O(1) `HV_SHARED_KEEP` context switches (`9,660 switches/s` with 2,019 entries each in `w29-tlb14-clean`).
+- **Wave 33 (`5ac0831`):** zero-NEON `hv_fast_slow_mem` in `_hv_slow_thunk` and `core/mmu.c` for page-crossing GPR `LDR`/`STR`/`LDP`/`STP` (`13 to 23K/s` page end plus `12 to 22K/s` second-page `other`), last-15-byte TLB misses, and non-SMC code-page writes (`16 to 34K/s`).
+- **Wave 34 (`15c8e91`):** cross-CPU early chaining in `hv_translate_place`, plus zero-NEON local GICv3 `ICC_IAR0/1`, `ICC_EOIR0/1`, and `CNTV_TVAL/CVAL` clearing `vtimer_level` via an atomic per-CPU GIC spinlock (targeting the top remaining 10 to 13K/s sysreg traps).
+- **Wave 35 (`660ed34`):** internal forward diamond conditional branch inlining inside superblocks (`try_inline_fwd_branch`), removing chain slots, cold stubs, and duplicate merge-point block translations on `if`/guard diamonds.
+- **Wave 36 (`eb58ef1`):** elide redundant `add x6, sp, #0` (`1.01%` of translated-code samples in `w22-sb1-prof`) on `[sp, #imm]` and `[sp, Xm]` accesses, and cache `hv_classify` kinds once per block in `hv_translate_emit`.
+- **Wave 37 (`71f8cf7`):** inline short unconditional forward `B +imm` (`if/else` diamonds) inside superblocks (`inline_b_mask`).
+- **Wave 38 (`9b89a2a`):** opt-in (`HV_SP_TLB=1`, default `0`) L1d-hot 1-`LDP` `sp_tlb[3]` stack TLB at `x28 + 0x690` (16-byte aligned, RW-only `TBZ #0`, `tag == 0` empty sentinel, populated inside `walk_begin..walk_end` with `code_pages` check, and cleared in all 16 local and remote TLBI drop / code-page protect / switch paths; verified by 12 new multi-CPU coherence checks in `test_mmu`).
+- **Wave 39 (`1096236`):** prefill iTLB (and empty 64 KB neighbors) during `cross_addend` via `hv_itlb_lookup_or_fill` so first-call cross-page `B`/`BL`/GOT stubs skip `_hv_xjump_slot_thunk`, check data TLB first in `got_direct_target`, cache decoded `HvMemOp` once per block, replace per-instruction group scans with O(1) `in_grp`, keep `pin_grp` across stolen-reg forward branches and safe inline sysregs, and skip redundant `code_sub` `SEQ_CST` RMW on warm code pages.
 
 ### 7.5 Next Chickadee measurements queued
 
-1. Interleaved A/B of clean Waves 23 to 35 against `e540bae` (starting from Normal thermal state where possible, plus sustained Hot runs).
-2. Automated Speedometer 3.0 harness (approve the one-time Safari Automation TCC prompt at `(1460, 710)` so `osascript` reads DOM scores cleanly) against the ~50.4 Neo target.
-3. Paired A/B of `HV_TLB_BITS=13` vs `14`, `HV_STATS=0` vs `10`, `HV_NO_PIC=0` vs `1`, `HV_GROUPS=0` vs `1`, and `cpus 2` vs `4`.
-4. Verify Settings > App Icon switching across Clean, Frosted, and Sidebar on the next Chickadee install.
+1. Interleaved A/B of clean Waves 23 to 39 (`1096236`, Release apps pre-built for both `HV_TLB_BITS=14` and `13`) against `e540bae` (starting from Normal thermal state where possible, plus sustained Hot runs).
+2. Paired A/B of `HV_SP_TLB=0` vs `1` (verifying 0 panics on 2-vCPU Chickadee and measuring stack-access speedup).
+3. Automated Speedometer 3.0 harness (approve the one-time Safari Automation TCC prompt at `(1460, 710)` so `osascript` reads DOM scores cleanly) against the ~50.4 Neo target.
+4. Paired A/B of `HV_TLB_BITS=13` vs `14`, `HV_STATS=0` vs `10`, `HV_NO_PIC=0` vs `1`, `HV_GROUPS=0` vs `1`, and `cpus 2` vs `4`.
+5. Verify Settings > App Icon switching across Clean, Frosted, and Sidebar on the next Chickadee install.
+
+## 8. 2026-12-29 update (Waves 72 to 77, hardware windows, `wft`, and `x28` to `x14`)
+
+### 8.1 Verified RecoveryOS boot telemetry on Chickadee (Wave 76 `4cff468` vs Wave 72 `d9b4e4b`)
+
+Both builds ran on Chickadee (`iPhone19,4`, A20 Pro, iOS 27.4) with `HV_TLB_BITS=14`, extended VA, 2 vCPUs, 6 GB guest RAM, `HV_EL0_WINDOW=2`, `HV_WIN2=31`, `HV_STATS=10`, and `HV_PROF_IOS=2`. Because the guest disk is paused at RecoveryOS Startup Disk Verification (`oliverames` password prompt), these are matched 85 s boot-to-RecoveryOS profiles rather than Desktop Speedometer runs. Wave 76 Arm A and Arm C ran with `HV_VIRTIO_NO_INDIRECT=1` (see Section 8.2) and started Warm. An earlier Normal-start Arm A run reached `t=41.5 s` (`603 MB` JIT) before an unrelated iOS 27.4 beta `InputUI` dext crash (`0` `Henge-*.ips`).
+
+| Metric | W72 Arm A (`win2+swin`) | W76 Arm A (`win2+swin`, 41.5 s N / 85 s W-H) | W72 Arm C (`+kwin33`) | W76 Arm C (`+kwin33`, 85 s 100% Warm) |
+|---|---|---|---|---|
+| Panics / Crashes / Restarts | 0 / 0 / 0 | 0 / 0 / 1 | 0 / 0 / 1 | **0 / 0 / 0** |
+| Peak `phys` / `min avail` (MiB) | 3,407.2 / 4,784.8 | 3,366.0 / 4,826.0 | 3,414.1 / 4,777.9 | **3,193.4 / 4,998.6 (-220.7 MiB)** |
+| `inline words/insn` (`mem`) | 3.61 (5.0) | **3.39 to 3.48 (4.0 to 4.2)** | 3.59 (4.9) | **3.38 (3.9 to 4.0)** |
+| Active `hvprof` JIT % / other images % | 62.1% / 20.1% | 60.8% / 13.0% (41.5 s), 60.4% / 19.8% (85 s) | 65.3% / 19.1% | 61.7% / 21.6% (`12.31% <redacted>`) |
+| Host syscalls (`mach_msg2`+`mmap`+`mprotect`) | 7.7% | 5.11% (41.5 s), 6.04 to 7.43% (85 s) | 5.21% | 5.71 to 7.35% |
+| Peak `el0` window faults/s (`pg/f`) | 28.9K (1.0) | **11.7K to 14.9K (1.8 to 2.1)** | 28.6K (1.0) | **11.2K to 15.7K (1.7 to 2.2)** |
+| `win2` faults/s (`pg/f`) | 15.4K (1.0) | **5.2K to 6.8K (1.8 to 2.2)** | 12.7K (1.0) | **4.5K to 8.1K (1.6 to 2.2)** |
+| `swin` faults/s (`pg/f`, `fb`) | 6.2K (1.0, fb 305) | **0.9K to 3.7K (2.5 to 2.8, fb 29 to 274)** | 4.5K (1.0, fb 121) | **0.8K to 3.2K (2.4 to 3.0, fb 27 to 425)** |
+| `kwin` faults/s (`pg/f`, `fb`) | n/a | n/a | 96 to 1/s (16.9 to 21.5, fb 0) | 68 to 381 to 0 to 4/s (18 to 21, fb 0) |
+| Median `light refills` / active `el1 page` | 545K / 414 to 643K/s | **140.5K / 34 to 51K/s** | 200K / 30 to 55K/s | **119.0K (-40.5%) / 15 to 47K/s** |
+| `a9541dcf` (`win2` check in `hvprof-words`) | 7.42% | **3.65% (-51%)** | 6.92% | **3.50% (-49%)** |
+| Display pacing | Legacy | `CAMetalDisplayLink` (0 crashes) | Legacy | `CAMetalDisplayLink` (0 crashes) |
+
+Verified wins landed across Waves 73 to 76:
+
+- **Lazy per-CPU tables and 32-bit `slot_xpa` (`3f0734a`):** cut peak Jetsam footprint by 220.7 MiB on Arm C (3,414.1 to 3,193.4 MiB, leaving 4,998.6 MiB available).
+- **Per-1MB chunk fault tables (`38876cb`, batch-order fix `4cff468`):** removed inline `adr xzr, cold_full` markers, cutting `inline words/insn` from 3.59 to 3.38 and `words/mem` from 4.9 to 3.9 or 4.0.
+- **64 KB non-contiguous L3 neighbor prefault + 1-syscall `ram->ro_entry` RO `vm_map` (`33cbb86`, `3f0734a`):** cut `el0` hardware faults roughly in half (28.6K/s at 1.0 pg/f down to 11.2 to 15.7K/s at 1.7 to 2.2 pg/f, with `swin` reaching 2.8 to 3.0 pg/f).
+- **`cold_swin` before `cold_win2` (`33cbb86`):** cut `win2` tag-check samples (`a9541dcf`) in half (7.42% to 3.65% on Arm A, 6.92% to 3.50% on Arm C).
+- **Un-stole guest `x28` (`1ca42f6`, `HvCpu *` moved to `x14`):** freed WebKit JSC's `notCellMaskRegister` to run natively in host `x28` with zero crashes.
+- **Scale SW-TLB fills, split `WalkCache` gens, and fast `TLBI ASIDE1` (`70e921c`):** cut median `light refills` by 40.5% on Arm C (200K/s to 119K/s).
+- **GCD kqueue DNS proxy (`a70264c`), batched `virtio-net` TX (`33cbb86`), deferred `'444f'` IOSurface writeback, and `CAMetalDisplayLink` (`3f17dc3`):** compiled cleanly with 0 warnings, passed `test_dns_lifecycle` (0 failures), and ran cleanly on Chickadee.
+
+### 8.2 Regressions caught and active bottlenecks
+
+- **`VIRTIO_RING_F_INDIRECT_DESC` default-on (`6c2d3da`, gated opt-in in `362d9a9`):** `AppleVirtIOBlockStorageDevice` (`106b:1a00`) negotiated bit 28 (`driver=110006244`), then hung boot at 12 s with `mmio 1020K/s` and `irq 39,218/s` (`w76-win2-swin-051735`). Gated behind `HV_VIRTIO_INDIRECT=1` until the indirect descriptor handling bug is isolated.
+- **`el0` window `SIGBUS` fallback storm (81K to 163K/s in both Wave 72 and Wave 76):** Arm C hit 81K to 163K/s `el0` window fallbacks alongside `12.31% <redacted>` in `hvprof` (`other images 21.6%`). Commit `362d9a9` added a 6-bucket `win_miss_why[6]` breakdown (`dum`, `alg`, `w1n`, `w1p`, `w2u`, `w2f`) to identify the exact cause on Wave 77.
+- **`d14201c7` (`sub x7, x14, #0x80000`, EL1 PAN=1 SW-TLB base):** rose from 8.43% to 9.45% in Arm C after Wave 75 routed EL1 `SP`/`FP` and const VAs directly to SW-TLB.
+- **Profiler `x28` to `x14` lag (`362d9a9`):** `host/prof_ios.c` and `tools/prof_words.py` still inspected `x28`, leaving `(el0 0.0%, el1 0.0%)` in Wave 76 `hvprof` output. Fixed for Wave 77.
+
+### 8.3 Wave 77 built and queued on Chickadee (`362d9a9`, verified on `home-server` 11/11 suites)
+
+- **Wave 77A (`43c5424`, `c1c0887`):** decoupled `HvWin2Slab` pool (12 slabs), dual-slot `win2a`/`win2b` heap slabs, adaptive `win2b` re-latching, and `HV_WIN2_FIRST` (`test_mmu` 320/320).
+- **Wave 77B (`6bda5d3`):** zero-NEON `hv_fast_dabt` directly from `hv_tlb_refill` and inline zero-NEON `ERET` IRQ/FIQ delivery (`test_exc` 275/275).
+- **Wave 77C (`8ce0880`, `c1c0887`):** WGUARD stride-pinned loop unrolling (`win1`/`swin`/`win2a`/`win2b`) for tight post-indexed EL0 loops (`strlen`, `memset`, scans).
+
