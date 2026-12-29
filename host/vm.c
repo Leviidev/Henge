@@ -136,7 +136,7 @@ static void board_poll(void) {
         /* The identity scan runs on its own thread (dt_fixup.c). Once the guest's
            GPU has drawn, the kernel has the tree in its registry: stop. */
         if (hv_vm_gpu_frames() > 0) {
-            hv_dt_fixup_stop();
+            hv_dt_fixup_signal_stop();
             dt_fixup_on = 0;
         }
     }
