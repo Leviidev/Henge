@@ -553,9 +553,21 @@ void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t len) {
 }
 
 HvMmio *hv_mmio_lookup(HvMachine *m, uint64_t pa) {
+    HvCpu *c = hv_self;
+    HvPerCpu *p = (c && c->m == m) ? c->pc_state : NULL;
+    if (p) {
+        uint32_t idx = p->last_mmio;
+        if (idx < (uint32_t)m->nmmio) {
+            HvMmio *d = &m->mmio[idx];
+            if (pa - d->pa < d->size) return d;
+        }
+    }
     for (int i = 0; i < m->nmmio; i++) {
         HvMmio *d = &m->mmio[i];
-        if (pa - d->pa < d->size) return d;
+        if (pa - d->pa < d->size) {
+            if (p) p->last_mmio = (uint32_t)i;
+            return d;
+        }
     }
     return NULL;
 }

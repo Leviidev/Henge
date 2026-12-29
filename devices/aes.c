@@ -33,8 +33,20 @@ static HvAesKey builtin(uint32_t sel) {
     return k;
 }
 
+static inline void aes_lock(HvAes *a) {
+    while (__atomic_exchange_n(&a->lock, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&a->lock, __ATOMIC_RELAXED)) __asm__ volatile("yield");
+}
+
+static inline void aes_unlock(HvAes *a) {
+    __atomic_store_n(&a->lock, 0, __ATOMIC_RELEASE);
+}
+
 static void update_irq(HvAes *a) {
-    hv_gicv3_set_irq(a->gic, a->intid, (a->irq_status & a->irq_enable) != 0);
+    uint8_t level = (a->irq_status & a->irq_enable) != 0;
+    if (level == a->irq_line) return;
+    a->irq_line = level;
+    hv_gicv3_set_irq(a->gic, a->intid, level);
 }
 
 static int has_payload(HvAes *a, uint32_t words) {
@@ -167,7 +179,9 @@ static int cmd_store_iv(HvAes *a) {
 
 static void fifo_process(HvAes *a) {
     if (!a->fifo_idx) return;
-    if (a->m->log >= 1 && getenv("HENGEVM_AES_LOG"))
+    static int aes_log = -1;
+    if (aes_log < 0) aes_log = getenv("HENGEVM_AES_LOG") != NULL;
+    if (a->m->log >= 1 && aes_log)
         fprintf(stderr, "hengevm: aes cmd %x (word %u of command %08x)\n", a->fifo[0] >> CMD_SHIFT, a->fifo_idx, a->fifo[0]);
     int done;
     switch (a->fifo[0] >> CMD_SHIFT) {
@@ -193,22 +207,27 @@ static void fifo_process(HvAes *a) {
 static uint64_t aes1_read(void *opaque, uint64_t off, unsigned size) {
     (void)size;
     HvAes *a = opaque;
+    aes_lock(a);
+    uint64_t r = 0;
     switch (off) {
-    case REG_STATUS: return a->status;
-    case REG_IRQ_STATUS: return a->irq_status;
-    case REG_IRQ_ENABLE: return a->irq_enable;
-    case REG_WATERMARK: return a->watermark;
-    case REG_Q_STATUS: return a->q_status;
-    case REG_FLAG_INFO: return a->flag_info;
+    case REG_STATUS: r = a->status; break;
+    case REG_IRQ_STATUS: r = a->irq_status; break;
+    case REG_IRQ_ENABLE: r = a->irq_enable; break;
+    case REG_WATERMARK: r = a->watermark; break;
+    case REG_Q_STATUS: r = a->q_status; break;
+    case REG_FLAG_INFO: r = a->flag_info; break;
     default:
         if (a->m->log >= 2) fprintf(stderr, "hengevm: aes: read of unknown offset %llx\n", (unsigned long long)off);
-        return 0;
+        break;
     }
+    aes_unlock(a);
+    return r;
 }
 
 static void aes1_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     (void)size;
     HvAes *a = opaque;
+    aes_lock(a);
     switch (off) {
     case REG_IRQ_STATUS: a->irq_status &= ~(uint32_t)v; break;
     case REG_IRQ_ENABLE: a->irq_enable = (uint32_t)v; break;
@@ -218,9 +237,11 @@ static void aes1_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
         break;
     default:
         if (a->m->log >= 2) fprintf(stderr, "hengevm: aes: write of unknown offset %llx\n", (unsigned long long)off);
+        aes_unlock(a);
         return;
     }
     update_irq(a);
+    aes_unlock(a);
 }
 
 static uint64_t aes2_read(void *opaque, uint64_t off, unsigned size) {
@@ -242,6 +263,8 @@ HvAes *hv_aes_create(HvMachine *m, HvGic *gic, uint64_t pa1, uint64_t pa2, int i
     a->status = 0x3f80; /* QEMU's reset values */
     a->q_status = 2;
     hv_machine_add_mmio(m, pa1, 0x4000, a, aes1_read, aes1_write, "aes");
+    m->mmio[m->nmmio - 1].self_locked = 1;
     hv_machine_add_mmio(m, pa2, 0x4000, a, aes2_read, aes2_write, "aes2");
+    m->mmio[m->nmmio - 1].self_locked = 1;
     return a;
 }
