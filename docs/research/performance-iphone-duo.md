@@ -312,9 +312,69 @@ Verified wins landed across Waves 73 to 76:
 - **`d14201c7` (`sub x7, x14, #0x80000`, EL1 PAN=1 SW-TLB base):** rose from 8.43% to 9.45% in Arm C after Wave 75 routed EL1 `SP`/`FP` and const VAs directly to SW-TLB.
 - **Profiler `x28` to `x14` lag (`362d9a9`):** `host/prof_ios.c` and `tools/prof_words.py` still inspected `x28`, leaving `(el0 0.0%, el1 0.0%)` in Wave 76 `hvprof` output. Fixed for Wave 77.
 
-### 8.3 Wave 77 built and queued on Chickadee (`362d9a9`, verified on `home-server` 11/11 suites)
+### 8.3 Waves 77 to 79 landed on fork `main` (`55afa52`, unmeasured on Chickadee Desktop)
 
 - **Wave 77A (`43c5424`, `c1c0887`):** decoupled `HvWin2Slab` pool (12 slabs), dual-slot `win2a`/`win2b` heap slabs, adaptive `win2b` re-latching, and `HV_WIN2_FIRST` (`test_mmu` 320/320).
 - **Wave 77B (`6bda5d3`):** zero-NEON `hv_fast_dabt` directly from `hv_tlb_refill` and inline zero-NEON `ERET` IRQ/FIQ delivery (`test_exc` 275/275).
-- **Wave 77C (`8ce0880`, `c1c0887`):** WGUARD stride-pinned loop unrolling (`win1`/`swin`/`win2a`/`win2b`) for tight post-indexed EL0 loops (`strlen`, `memset`, scans).
+- **Wave 77C (`8ce0880`, `c1c0887`):** `WGUARD` stride-pinned loop unrolling (`win1`/`swin`/`win2a`/`win2b`) for tight post-indexed EL0 loops (`strlen`, `memset`, scans).
+- **Wave 78C (`d57cb5b`):** placed the EL1 `PAN=1` SW-TLB table (`table == 2`) at offset 0 right below `HV_HOST_CPU`, removing the `sub x7, x14, #0x80000` hotspot from EL1 memory accesses.
+- **Wave 78A (`13c4be8`):** moved host scratch registers from `x6`/`x7` to `x12`/`x13` so guest `x6` and `x7` run natively instead of spilling through `HvCpu`.
+- **Wave 78D (`f18b309`):** added a 64-miss `win2` `SIGBUS`-storm circuit breaker with a per-window 4-tag blacklist, capped `HV_EL0_WINDOW=2` primary windows at 10 when `HV_WIN2` is active so `win2` slabs fit, and added symmetric lower and upper 32 KB `WGUARD` bands on `win1` and `kwin`.
+- **Wave 78B (`6e1c28c`):** added intra-block `win_ok_mask` bounds proofs across `win1`/`kwin` accesses (covering offsets within +/-16,000 B inside symmetric `WGUARD`, `ADD`/`SUB`/`MOV` propagation, forward diamond meets, and cold-exit soundness on used proofs).
+- **Wave 79 (`4c9fe66`):** scheduled `put_return` and `put_call` `RET_SALT` loads in parallel with table math, replaced `put_swin_mask_check`'s `UBFM`+`CBZ` with one `TBZ`, elided idle `exit_req` atomic RMWs, raised non-stride loop unrolling to `body_n <= 12`, and added 2-pointer (`memcpy`/`memcmp`) plus EL1 `kwin` stride-pinned loop unrolling.
+- **`passOK:` fix (`55afa52`):** switched `devices/pvg_metal.m` to query `![device supportsFamily:MTLGPUFamilyApple5]` directly so `test_graphics_bounds` (`test_other_records:787`) honors swapped test devices.
+
+Verification: all 11 non-GPU engine suites (`test_classify`, `test_operands`, `test_jit`, `test_mem`, `test_exc` 275/275, `test_mmu` 327/327, `test_dns_lifecycle`, `test_graphics_rings`, `test_shutdown`, `test_legacy_vmm` 166/166, `test_platform`) passed on `home-server` (`~/ci/quiet.py`) with 0 warnings and 0 NEON instructions in `mmu.o` and `window.o`. GitHub Actions run `52529202326` on `55afa52` covers the macOS Metal/GPU suite (`test_graphics_bounds`).
+
+### 8.4 RecoveryOS boot loop resolved and next measurements
+
+The `04:44` to `05:39 AM` Chickadee boots (`w72`, `w76`, `w77`) all landed in RecoveryOS Startup Disk Verification rather than macOS Desktop because Chickadee's live `auxiliary.bin` carried `ignition-failure-reason=failed to load trust cache: cryptex = os: 89` and `IASCurrentInstallPhase=OS Installer`. Restoring the clean Nov 13 backup `auxiliary.bin` (archived original at `/tmp/chickadee-aux/auxiliary.bin`, 64 GB `disk.img` untouched) and clearing `Documents/henge-env.txt` returned Chickadee to the macOS 27.2 Desktop.
+
+Because Wave 72 to 77 phone numbers are RecoveryOS boot telemetry and Waves 78 to 79 are unmeasured on Chickadee, the next step is a fresh, thermally controlled Desktop and Speedometer 3.0 A/B pass starting at Normal thermal state, followed by the next ranked engine candidates:
+
+1. **Wave 80A (dual-slot `HvKernelWindow`, `kwin1` + `kwin2`):** Wave 77 RecoveryOS telemetry still showed 307K/s EL1 light refills (142K/s conflict) while single-slot `kwin` latched once during early boot (18.2 pg/fault, 0 fallbacks). A second slot can hold XNU kernel/zalloc and physmap together.
+2. **Wave 80B (cold JIT bloat pruning on `SP`/`FP` and const-VA accesses):** `use_swin` and `use_win2` still emit roughly 54 unreachable cold words per stack or frame-pointer load, driving the 15.3x code expansion and 1,536 MB ring evictions seen in real Desktop runs (`w68`).
+
+### 8.5 Verified 4-vCPU Desktop + Speedometer 3.0 results (Waves 79 to 84, Chickadee)
+
+Switching Chickadee (`iPhone19,4`, A20 Pro, iOS 27.4) from 2 vCPUs to **4 vCPUs** (8 GB RAM, 1,536 MB JIT, macOS 27.2 `26B123`) resolved blank Safari viewports completely: macOS enables WebKit `UseGPUProcessForDOMRenderingEnabled = True` at 4+ CPUs, eliminating the ~350 IOSurface sandbox errors seen at 2 vCPUs and rendering live Safari tabs at 60 FPS with 0 to 1 IOSurface errors.
+
+| Run / Config (4 vCPUs, live Safari) | Speedometer 3.0 | Duration | `JSC_20M` (thermal clock proxy) | `SPAWN_50` per spawn | Disk (`dd` 32 MB w / r) | Notes |
+|---|---|---|---|---|---|---|
+| `3155e17` baseline (`win0`, `HV_QOS=asym`, `HV_THERMAL_GOVERNOR=1`) | **2.70 ± 0.54** | 170 s | 98 / 48 / 39 / 20 / 20 ms | 6.91 to 8.96 ms | 1.95 GB/s | Default asymmetric QoS + thermal governor |
+| Wave 82 Test 1B (`win0`, `HV_QOS=ui`, `HV_THERMAL_GOVERNOR=0`, default `HV_SHARED_KEEP=1`) | **5.29 ± 0.19 (+96%)** | 75 s | **20 to 23 ms** | **4.90 to 5.23 ms** | **2.19 GB/s** | 60.1 FPS live Safari, 0 IOSurface errors |
+| Wave 83 Run A (`win0`, `HV_SHARED_KEEP=0`, heat-soaked + 400 MB update download) | 2.72 ± 0.33 | 125 s | 31 / 26 / 38 ms | 15.0 to 26.4 ms | 306 MB/s | Noisy (`network rx 276,797` from SoftwareUpdate) |
+| Wave 83 Run B (`win0`, `HV_SHARED_KEEP=1`, deeply heat-soaked) | 3.49 ± 0.53 | 95 s | 36 to 37 ms | 8.25 to 10.97 ms | — | Clean (`rx 7,042`); +28% over Run A despite slower clock (~6.46 normalized to 20 ms) |
+| Wave 84 Run 1 (`win0`, `HV_SHARED_KEEP=0`, Hot) | 3.03 ± 0.41 | 120 s | 23 to 24 ms (post-run 27 to 41 ms) | 5.80 to 15.00 ms | 661 MB/s w / 4.98 GB/s r | Confirmed `HV_SHARED_KEEP=1` alone is worth ~+75% vs `HV_SHARED_KEEP=0` (`5.29` vs `3.03`) |
+
+Reference target: MacBook Neo (A18 Pro) measures ~48.6 on Speedometer 3.0 (49.3 on 3.1). Note that `JSC_20M` swings from 20 to 23 ms (Warm / fresh Hot) to 36 to 37 ms (deeply heat-soaked, ~1.85x clock drop), so A/B comparisons must log `JSC_20M` alongside Speedometer 3.0.
+
+#### 120,000-sample `hvprof` + `HV_STATS=10` breakdown on `win0` (4 vCPUs, Speedometer 3.0)
+
+- **Time split (`idle 8.6%`):** `jit 70.3%` (`el0 54.4%`, `el1 15.9%`), C runtime + thunks `25.3%`, host OS `4.4%` (`2.75% swtch_pri` from `sched_yield()` in `tr_lock()`, `0.41% _platform_memmove`, `0.27% __ulock_wait`, `0.25% __ulock_wake`).
+- **JIT code expansion (`3.26 to 3.85` inline words/insn; `53%` inline, `39 to 41%` out-of-line, `6 to 8%` literals):** `copy 41 to 44% x 1.0`, `memory 29 to 34% x 5.5 to 5.8` (over half of all inline JIT code), `branch 17 to 19% x 3.7 to 7.3`, `branch-reg 2% x 11.2 to 14.5`.
+- **Top C hotspots:** `tlb_switch_user_impl 1.00%`, `ijc_resolve_block 0.81%`, `hv_chain_slot_thunk 0.66%`, `hv_fast_el_helper (DC ZVA) 0.65%`, `mmu_walk_ctx 0.54%`, `hv_pic_miss_thunk 0.47%`, `hv_block_find_live 0.40%`, `tlb_fill 0.38%`, `prefill_l3_neighbors 0.38%`, `wr_slot_note 0.34%`.
+- **Engine counters during Speedometer:** `translated 29.6K/s` (12% of CPU), `12 evictions: 6,052 ms` (`blocks 1,159 ms`, `exits 4,506 ms`, `icache 387 ms`), `translation lock 657/s (15.1% of 1 CPU)`, `tlbi acks 826 to 1,829/s (5.6 to 6.6%)`, `light refills 485 to 495K/s` (`shared 6 to 14 GB: 257K/s`, `64 to 512 GB: 85K/s` with 99.6% in `[448 to 480 GB]` 22.4K/s and `[480 to 512 GB]` 62.3K/s), `whole-TLB flushes/s: <200 us 70, later 4; left out 602 (0 of them late)`, `whole branch-cache drops/s: user 82, kernel 79`.
+- **Memory headroom:** `phys=4,724.1 MiB`, `resident=4,386.2 MiB`, `available-before-jetsam=3,467.9 MiB` with 8 GB guest RAM and 1,536 MB JIT.
+
+#### Fixes and engineering landed in Waves 80 to 84 (on fork `main`, `test_mmu` 343/343, 0 NEON in `mmu.o`/`window.o`)
+
+- **Wave 80A / 81A / 81B / 82A / 82B:** Placed EL0 SW-TLB at table slot 0 (`hv_tlb_phys_table(t) == t`), replaced per-group inline fallback copies with 4-word `HV_EXIT_NOGROUP` stubs, shared `cold_win_hit`/`g_win_hit`, raised `HV_WINDOW_POOL_MAX=32`, defaulted `HV_WIN2=0`, and added a `<4 CPUs` Safari WebKit note in `MacSettingsView.swift`.
+- **Wave 82.1 (3 hardware-window bugs fixed):**
+  1. `core/window.c`: fixed 32 KB top-of-window `mmap` under-allocation (`size` = full usable span, `mmap(size + 2 * WGUARD)`, `base = p + WGUARD` for `win1`, `kwin`, `swin`, `win2`), covered by the `0x17fffedd7` regression test in `tests/test_mmu.c`.
+  2. `core/translate.c`: added `ISLAND_GREFILL` + SW-TLB retry (saving/reloading `HV_SCR0` in `HV_CPU_SPILL(0)` when `o->addr == HV_SCR0`) to windowed `OOL_GROUP` so out-of-window grouped accesses no longer trigger 8.83M blocks/s fallback exits.
+  3. `core/translate.c`: excluded EL1 `SP`/`FP`/`sp_derived` from `kwin_el1_ok` and `plan_groups` `op_win`.
+- **Wave 83:**
+  - `host/vm.c`: defaulted iOS vCPU threads to `QOS_CLASS_USER_INTERACTIVE` (`HV_QOS=ui`) and `HV_THERMAL_GOVERNOR=0` (keeping `asym` and `1` opt-in), capturing the verified +96% Speedometer 3.0 gain.
+  - `core/dispatch.c`: removed `sched_yield()` (`swtch_pri 2.75%`) from `tr_lock()`.
+  - `core/translate.c`: zero-spill inline `DC ZVA` and `IC IVAU` via `HV_SCR0/1/2` (removing 6 RAM spills per 64-byte line); restricted Wave 78B `WinProof` (`proof_id`) to `win == 1 && sp_like` (stopping the 4.19M blocks/s out-of-window exit storm on `[64 GB, 512 GB)` heap pointers); added `HV_EL0_WINDOW=3` (const-VA confirmed-RO `swin` loads only, with monotonic seqlock-protected `sw->ok_seq` cache and full mode-3 routing via `hv_window_has_primary`/`hv_window_has_swin`).
+- **Wave 84A / 84B (pending Chickadee A/B measurement):**
+  - `core/machine.h`, `core/sysreg.c`, `core/mmu.c`: expanded `switch_flush_pc[4]` to `[16]`, restricted recording to kernel PCs (`(pc >> 55) & 1`), and widened the `late` match window from 200 us (`4,800` ticks) to 500 us (`12,000` ticks) while preserving `HV_SWITCH_FLUSH=5` kernel audits. Fixes boot-time starvation of `switch_flush_pc[4]` (`0 of them late`) that caused 70/s full kernel-TLB + 4 MB IJC + `ret_tab` + `pic_tab` wipes.
+  - `core/mmu.c`: added `shared_kept_ttbr0` so `tlb_flush_user_slots_impl(cpu, 1)` (XNU's post-`TTBR0` `TLBI VMALLE1`, 602/s) preserves verified `shared_fills[]` when `HV_SHARED_KEEP` is active and neither fill list overflowed.
+
+#### Operational learnings (RecoveryOS loop and device testing)
+
+- **Recurring RecoveryOS "Verify Startup Disk" loop root cause:** On first boot of the Nov 13 macOS 27.2 image, macOS `softwareupdated` / `STExtractionService` downloaded ~400 MB (`rx 276,797`) of background Software Update / Rapid Security Response (`SplatEnabled = 1`) Cryptex updates and staged a Cryptex in Preboot. On subsequent reboot, iBoot failed verification (`ignition-failure-reason=missing personalized manifest in full security: 2`) on the virtual ECID and looped in RecoveryOS. Fix: disable all `com.apple.SoftwareUpdate` automatic keys (`AutomaticCheckEnabled`, `SplatEnabled`, `AutomaticDownload`, `AutomaticallyInstallMacOSUpdates`, `ConfigDataInstall`, `CriticalUpdateInstall` = `false`) before rebooting (do not run `softwareupdate --schedule off`, which re-enables `AutomaticCheckEnabled` on macOS 27).
+- **Safe shutdown log check:** Always filter out `[prev]` lines when polling `Documents/henge.log` for `"the machine stopped.*disks flushed, machine released"`, or a prior run's line triggers an early kill.
+- **Next measurements and Wave 85 queue:** (1) Measure Wave 84A/84B (`win0 + HV_SHARED_KEEP=1`, `+HV_SP_TLB=1`, `+HV_EL0_WINDOW=3`, and fixed `HV_EL0_WINDOW=2 + HV_WIN2=32/35 + HV_WIN2_FIRST=1 + HV_EL1_WINDOW=33`, since `[448 to 512 GB]` holds 99.6% of WebKit's 64 to 512 GB traffic); (2) cut the 4.5 s stop-the-world eviction exit-unchaining cost (`seg_slots` doubly-linked list unlinking) and enable `pin_win` / `WinProof` reuse on `win2_hot` accesses.
 
