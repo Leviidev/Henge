@@ -53,6 +53,42 @@ static void wc_clear_half(HvPerCpu *p, int hi) {
         if ((p->wc_ent[i].tag & 9ull) == (want | 1ull)) p->wc_ent[i].tag = 0;
 }
 
+static void wc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int hi) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!p) return;
+    if (!len) {
+        wc_clear_half(p, hi);
+        return;
+    }
+    uint64_t tcr = cpu->tcr_el1;
+    int g = granule_bits(hi ? (tcr >> 30) & 3 : (tcr >> 14) & 3, hi);
+    uint32_t tsz = hi ? (tcr >> 16) & 63 : tcr & 63;
+    if (tsz < 16) tsz = 16;
+    if (tsz > 39) tsz = 39;
+    int inputsize = 64 - (int)tsz;
+    int l2_shift = g + (g - 3);
+    uint64_t in_mask = inputsize >= 64 ? ~0ull : ((1ull << inputsize) - 1);
+    uint64_t lo = va & in_mask;
+    if (len > in_mask - lo) {
+        wc_clear_half(p, hi);
+        return;
+    }
+    uint64_t r_lo = lo >> l2_shift;
+    uint64_t r_hi = (lo + len - 1) >> l2_shift;
+    uint64_t want_bits = ((uint64_t)hi << 3) | 1ull;
+    uint64_t want_g = ((uint64_t)((g - 12) >> 1) << 1);
+    for (int i = 0; i < HV_WALK_CACHE_SIZE; i++) {
+        uint64_t tag = p->wc_ent[i].tag;
+        if ((tag & 9ull) != want_bits) continue;
+        if ((tag & 6ull) != want_g) {
+            p->wc_ent[i].tag = 0;
+            continue;
+        }
+        uint64_t r = tag >> 4;
+        if (r >= r_lo && r <= r_hi) p->wc_ent[i].tag = 0;
+    }
+}
+
 static void wc_drop_va(HvCpu *cpu, uint64_t va) {
     HvPerCpu *p = cpu->pc_state;
     if (!p) return;
@@ -432,7 +468,7 @@ void hv_tlb_flush_user(HvCpu *cpu) {
 /* A TLBI for a big user range: only the user entries filled since the last
    flush that fall in it (all of them if there were too many to list). */
 void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
-    wc_clear_half(cpu->pc_state, 0);
+    wc_drop_range(cpu, va, len, 0);
     uint32_t n = cpu->nuser_fills;
     if (n > HV_USER_FILLS) {
         hv_tlb_flush_user(cpu);
@@ -456,7 +492,7 @@ void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
    second, Sequoia none). Up to 64 MB page by page, as small ranges are; past that, a scan for kernel entries in the range
    and the kernel half of the branch caches. */
 void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
-    wc_clear_half(cpu->pc_state, 1);
+    wc_drop_range(cpu, va, len, 1);
     if (cpu->m && cpu->m->stats_interval) cpu->m->stats.kernel_ranges++;
     uint64_t first = va & ~(uint64_t)PAGE_MASK;
     if (len <= (4096ull << HV_TLB_PAGE_BITS)) {

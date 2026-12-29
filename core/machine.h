@@ -154,7 +154,7 @@ typedef struct HvTlbStash {
     HvTlbEntry *ent;
 } HvTlbStash;
 
-#define HV_WALK_CACHE_SETS 64
+#define HV_WALK_CACHE_SETS 128
 #define HV_WALK_CACHE_WAYS 2
 #define HV_WALK_CACHE_SIZE (HV_WALK_CACHE_SETS * HV_WALK_CACHE_WAYS)
 typedef struct HvWalkCacheEntry {

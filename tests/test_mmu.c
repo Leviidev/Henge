@@ -573,6 +573,21 @@ int main(void) {
                 failures++;
             }
         }
+        /* Range-scoped WalkCache drop: flushing one user 32 MB region preserves another. */
+        hv_tlb_flush(&cpu);
+        cpu.ttbr0_el1 = (10ull << 48) | r0a;
+        expect("wc range prime A", &cpu, 0x100004000ull, HV_ACC_READ, 0, 0x40004000ull, 0);
+        expect("wc range prime B", &cpu, 0x200008000ull, HV_ACC_READ, 0, 0x40008000ull, 0);
+        hv_tlb_flush_user_range(&cpu, 0x100000000ull, 1ull << 20);
+        uint64_t wc_h0 = m.stats.wc_hits, wc_m0 = m.stats.wc_misses;
+        expect("wc range keeps untouched L2", &cpu, 0x200008000ull, HV_ACC_READ, 0, 0x40008000ull, 0);
+        expect("wc range drops flushed L2", &cpu, 0x100004000ull, HV_ACC_READ, 0, 0x40004000ull, 0);
+        checks += 2;
+        if (m.stats.wc_hits <= wc_h0 || m.stats.wc_misses <= wc_m0) {
+            printf("  FAIL wc range drop: hits +%llu misses +%llu\n",
+                   (unsigned long long)(m.stats.wc_hits - wc_h0), (unsigned long long)(m.stats.wc_misses - wc_m0));
+            failures++;
+        }
         m.stats_interval = 0;
         hv_knob[HV_K_WALKCACHE] = saved_wc;
     }
