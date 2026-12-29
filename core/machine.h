@@ -371,6 +371,10 @@ void hv_big_lock(HvMachine *m);
 void hv_big_unlock(HvMachine *m);
 /* Let a waiting CPU run (the lock is held again on return). */
 void hv_big_yield(HvMachine *m);
+/* Park an active vCPU while performing slow host device work (e.g. Metal shader compile) so peer vCPUs'
+   TLBIs and JIT evictions never stall waiting for it. Safe no-op if already parked or not a vCPU thread. */
+int hv_cpu_park_if_active(HvCpu *cpu);
+void hv_cpu_unpark(HvCpu *cpu);
 /* Make every CPU leave its block at the next exit. */
 void hv_machine_kick_all(HvMachine *m);
 /* Publish a terminal reason, then wake all CPUs, including CPU_OFF waits.

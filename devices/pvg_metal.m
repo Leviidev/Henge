@@ -66,9 +66,10 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
 @public
     id object;
     uint32_t entry[3];
-    /* A buffer's guest pages, mapped contiguously. */
+    /* A buffer's guest pages, mapped contiguously (or pointing directly into guest RAM when contiguous). */
     uint8_t *mapped;
     BOOL mapping_in_buffer; /* the buffer over them frees them */
+    BOOL direct_ram;        /* mapped points directly into guest RAM: never vm_deallocate */
     BOOL plain_buffer; /* the object is that buffer */
     uint32_t generation; /* a new mapping since: what was made from it is out of date */
     HvObject *follows; /* made from this one's buffer */
@@ -117,7 +118,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
 
 @implementation HvObject
 - (void)dealloc {
-    if (mapped && !mapping_in_buffer) vm_deallocate(mach_task_self(), (vm_address_t)mapped, (length + 0x3fff) & ~0x3fffull);
+    if (mapped && !mapping_in_buffer && !direct_ram) vm_deallocate(mach_task_self(), (vm_address_t)mapped, (length + 0x3fff) & ~0x3fffull);
     if (iosurface) CFRelease(iosurface);
     free(pages);
     free(tex_layout);
@@ -281,10 +282,33 @@ static float hv_half_shown(float v, int mode) { /* what the screen shows for a h
    writing to pages the guest has freed and used again would corrupt its memory.) */
 static BOOL map_pages(HvReplay *r, uint32_t task, HvObject *o) {
     uint64_t n = (o->length + 0x3fff) >> 14;
-    vm_address_t base = 0;
-    if (vm_allocate(mach_task_self(), &base, n << 14, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return NO;
     uint32_t *pages = calloc(n, 4);
+    if (!pages) return NO;
     hv_pvg_lite_task_pages(r->lite, task, o->vpage, n, pages);
+    /* Fast path: when all guest pages are physically contiguous in guest RAM (always true for 1-page
+       16 KB uniform/vertex buffers), point directly into guest RAM and skip vm_allocate + vm_remap. */
+    uint8_t *src0 = (n && pages[0]) ? hv_pvg_lite_page(r->lite, pages[0]) : NULL;
+    if (src0) {
+        uint64_t run = 1;
+        while (run < n && pages[run]) {
+            uint8_t *next = hv_pvg_lite_page(r->lite, pages[run]);
+            if (next != src0 + (run << 14)) break;
+            run++;
+        }
+        if (run == n) {
+            free(o->pages);
+            o->pages = pages;
+            o->mapped = src0;
+            o->direct_ram = YES;
+            o->mapping_in_buffer = NO;
+            return YES;
+        }
+    }
+    vm_address_t base = 0;
+    if (vm_allocate(mach_task_self(), &base, n << 14, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+        free(pages);
+        return NO;
+    }
     for (uint64_t i = 0; i < n; i++) {
         uint8_t *src = pages[i] ? hv_pvg_lite_page(r->lite, pages[i]) : NULL;
         if (!src) {
@@ -304,6 +328,7 @@ static BOOL map_pages(HvReplay *r, uint32_t task, HvObject *o) {
     free(o->pages);
     o->pages = pages;
     o->mapped = (uint8_t *)base;
+    o->direct_ram = NO;
     return YES;
 }
 
@@ -311,6 +336,9 @@ static BOOL map_pages(HvReplay *r, uint32_t task, HvObject *o) {
 static id<MTLBuffer> buffer_over_mapping(HvReplay *r, HvObject *o) {
     uint8_t *base = o->mapped;
     NSUInteger bytes = (NSUInteger)((o->length + 0x3fff) & ~0x3fffull);
+    if (o->direct_ram) {
+        return [r->device newBufferWithBytesNoCopy:base length:bytes options:MTLResourceStorageModeShared deallocator:nil];
+    }
     id<MTLBuffer> b = [r->device newBufferWithBytesNoCopy:base length:bytes options:MTLResourceStorageModeShared
                                               deallocator:^(void *at, NSUInteger size) { vm_deallocate(mach_task_self(), (vm_address_t)at, size); }];
     if (b) o->mapping_in_buffer = YES;
@@ -329,8 +357,9 @@ static void refresh_pages(HvReplay *r, uint32_t task, HvObject *o) {
     if (same) return;
     uint8_t *old = o->mapped;
     BOOL old_in_buffer = o->mapping_in_buffer;
+    BOOL old_direct = o->direct_ram;
     if (!map_pages(r, task, o)) return;
-    if (!old_in_buffer) vm_deallocate(mach_task_self(), (vm_address_t)old, n << 14);
+    if (!old_in_buffer && !old_direct) vm_deallocate(mach_task_self(), (vm_address_t)old, n << 14);
     o->mapping_in_buffer = NO;
     o->generation++;
     o->guest_copy = nil;
@@ -950,24 +979,41 @@ static void sync_iosurface(HvObject *s) {
     }
     surface->surface_w = (uint32_t)sw, surface->surface_h = (uint32_t)sh;
     uint64_t n = surface->length >> 14;
-    vm_address_t base = 0;
     const uint32_t *pages = (list & 1) ? hv_pvg_lite_phys(lite, (uint64_t)(list & ~1u) << 12, n * 4) : NULL;
-    if (!pages || vm_allocate(mach_task_self(), &base, surface->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+    if (!pages || !n) {
         [self complain:[NSString stringWithFormat:@"surface %llu has no pages", mapping]];
         return nil;
     }
-    surface->mapped = (uint8_t *)base;
-    for (uint64_t i = 0; i < n; i++) {
-        if (!(pages[i] & 1)) continue;
-        uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[i] & ~1u) << 12, 0x4000);
-        if (!src) continue;
-        vm_address_t to = base + (i << 14);
-        vm_prot_t cur, max;
-        vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+    uint8_t *src0 = (pages[0] & 1) ? hv_pvg_lite_phys(lite, (uint64_t)(pages[0] & ~1u) << 12, 0x4000) : NULL;
+    BOOL contig = src0 != nil;
+    for (uint64_t k = 1; contig && k < n; k++) {
+        if (!(pages[k] & 1) || hv_pvg_lite_phys(lite, (uint64_t)(pages[k] & ~1u) << 12, 0x4000) != src0 + (k << 14))
+            contig = NO;
     }
-    surface->object = [device newBufferWithBytesNoCopy:surface->mapped length:surface->length options:MTLResourceStorageModeShared
-                                           deallocator:^(void *at, NSUInteger size) { vm_deallocate(mach_task_self(), (vm_address_t)at, size); }];
-    surface->mapping_in_buffer = surface->object != nil;
+    if (contig) {
+        surface->mapped = src0;
+        surface->direct_ram = YES;
+        surface->object = [device newBufferWithBytesNoCopy:surface->mapped length:surface->length options:MTLResourceStorageModeShared deallocator:nil];
+        surface->mapping_in_buffer = NO;
+    } else {
+        vm_address_t base = 0;
+        if (vm_allocate(mach_task_self(), &base, surface->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+            [self complain:[NSString stringWithFormat:@"surface %llu has no pages", mapping]];
+            return nil;
+        }
+        surface->mapped = (uint8_t *)base;
+        for (uint64_t i = 0; i < n; i++) {
+            if (!(pages[i] & 1)) continue;
+            uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[i] & ~1u) << 12, 0x4000);
+            if (!src) continue;
+            vm_address_t to = base + (i << 14);
+            vm_prot_t cur, max;
+            vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+        }
+        surface->object = [device newBufferWithBytesNoCopy:surface->mapped length:surface->length options:MTLResourceStorageModeShared
+                                               deallocator:^(void *at, NSUInteger size) { vm_deallocate(mach_task_self(), (vm_address_t)at, size); }];
+        surface->mapping_in_buffer = surface->object != nil;
+    }
     surfaces[key] = surface;
     if (planes >= 2) {
         surface->alloc = alloc;
@@ -2086,28 +2132,32 @@ typedef struct {
     tracing = hv_pvg_trace_on() != 0;
     if (tracing) fprintf(stderr, "trace: exec task %u, %u resources, %u buffers\n", task, nres, nbuf);
     double t_begin = now_seconds();
-    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLCommandBuffer> cb = nil;
     id<MTLBlitCommandEncoder> blit = nil;
     BOOL sync_after = NO;
     for (uint32_t i = 0; i < nres; i++) {
         HvObject *o = [self object:res[i * 2] task:task];
         if (!o) continue;
         if (o->mapped) refresh_pages(self, task, o);
-        if (o->surface) sync_iosurface(o->surface);
+        uint32_t rflags = res[i * 2 + 1];
+        if (o->surface && !((rflags & 2) && !(rflags & 1))) sync_iosurface(o->surface);
         if (getenv("HV_PVG_TALLY") && (o->entry[0] & 0xff) == OBJ_MAPPED_TEXTURE) {
             static uint32_t seen[256];
-            uint32_t f = res[i * 2 + 1] & 0xff, key = res[i * 2] & 0xff;
+            uint32_t f = rflags & 0xff, key = res[i * 2] & 0xff;
             if (seen[key] != f + 1) {
                 seen[key] = f + 1;
-                fprintf(stderr, "pvgres task %u ref %u mapped flags %x\n", task, res[i * 2], res[i * 2 + 1]);
+                fprintf(stderr, "pvgres task %u ref %u mapped flags %x\n", task, res[i * 2], rflags);
             }
         }
-        if (res[i * 2 + 1] & 1) o->guest_stale = NO, o->host_valid = NO; /* the guest wrote it */
+        if (rflags & 1) o->guest_stale = NO, o->host_valid = NO; /* the guest wrote it */
         if (o->guest_backed && !o->host_valid) {
-            if (!o->guest_stale) [self page:o toGuest:NO task:task blit:&blit commandBuffer:cb];
+            if (!o->guest_stale) {
+                if (!cb) cb = [queue commandBuffer];
+                [self page:o toGuest:NO task:task blit:&blit commandBuffer:cb];
+            }
             o->host_valid = YES;
         }
-        if (res[i * 2 + 1] & 4) sync_after = YES;
+        if (rflags & 4) sync_after = YES;
     }
     [blit endEncoding];
     /* Bit 1: this exec writes it, so the guest's copy is out of date from here on. Never
@@ -2150,6 +2200,7 @@ typedef struct {
             }
             continue;
         }
+        if (!cb) cb = [queue commandBuffer];
         if (!e && type == 1) e = [cb computeCommandEncoder], pipeline_set = NO;
         if (!e && type == 2) e = [cb blitCommandEncoder];
         etype = type;
@@ -2189,11 +2240,13 @@ typedef struct {
             if (!(res[i * 2 + 1] & 4)) continue;
             HvObject *o = [self object:res[i * 2] task:task];
             if (!o || !o->guest_backed) continue;
+            if (!cb) cb = [queue commandBuffer];
             [self page:o toGuest:YES task:task blit:&back commandBuffer:cb];
             o->guest_stale = NO;
         }
         [back endEncoding];
     }
+    if (!cb) return NO;
     double t1 = now_seconds();
     [self commit:cb channel:ch stamp:stamp complete:YES];
     double t2 = now_seconds();
