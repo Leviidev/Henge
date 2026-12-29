@@ -56,6 +56,12 @@ struct MacSettingsView: View {
                 .padding(.horizontal, 17)
                 .padding(.vertical, 10)
                 .deskCard()
+                if cpus < 4 {
+                    Text("macOS 27 disables WebKit GPU DOM rendering below 4 CPUs, which leaves Safari pages blank. Use 4 or more CPUs for Safari.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                }
 
                 DeskHeading("About This Mac")
                 VStack(alignment: .leading, spacing: 12) {
